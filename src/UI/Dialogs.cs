@@ -28,10 +28,17 @@ namespace UltimateAlarm.UI
         private readonly object _previewLock = new object();
         private ManualResetEvent _previewStop;
         private Icon _dialogIcon;
+        private readonly string _timeZoneId;
 
         public AlarmEditorDialog(AlarmItem existing)
+            : this(existing, null)
+        {
+        }
+
+        public AlarmEditorDialog(AlarmItem existing, string timeZoneId)
             : base(false, false, false, true)
         {
+            _timeZoneId = timeZoneId;
             Result = existing != null ? CloneItem(existing) : new AlarmItem();
             Text = existing != null ? "Edit Alarm" : "New Alarm";
             Size = new Size(564, 616);
@@ -82,7 +89,7 @@ namespace UltimateAlarm.UI
             content.Controls.Add(_dtTime);
 
             AddFieldLabel(content, "One-Shot", 304, y + 8);
-            DateTime defDate = DateTime.Today;
+            DateTime defDate = TrustedClock.GetNow(_timeZoneId).Date;
             if (!string.IsNullOrEmpty(Result.OneShotDate))
             {
                 DateTime parsedDate;
@@ -426,9 +433,10 @@ namespace UltimateAlarm.UI
             Result.DaysOfWeek = days.ToArray();
             if (Result.IsOneShot())
             {
+                DateTime trustedNow = TrustedClock.GetNow(_timeZoneId);
                 DateTime targetDate = _dtOneShotDate.Value.Date;
                 DateTime occ = new DateTime(targetDate.Year, targetDate.Month, targetDate.Day, Result.Hour, Result.Minute, 0);
-                if (occ <= DateTime.Now && targetDate == DateTime.Today)
+                if (occ <= trustedNow && targetDate == trustedNow.Date)
                 {
                     occ = occ.AddDays(1);
                 }
@@ -706,6 +714,495 @@ namespace UltimateAlarm.UI
             int ans = a + (b * c);
             prompt = string.Format("Solve to dismiss:   {0} + {1} x {2} = ?", a, b, c);
             return ans.ToString(CultureInfo.InvariantCulture);
+        }
+    }
+
+    internal sealed class TimeVerificationDialog : DarkChromeForm
+    {
+        private sealed class TimeZoneEntry
+        {
+            public string Id;
+            public string Display;
+            public override string ToString() { return Display; }
+        }
+
+        public string SelectedTimeZoneId { get; private set; }
+        public bool ConfirmedByUser { get; private set; }
+
+        private readonly bool _isPromptAfterDriftOrFirstRun;
+        private readonly List<TimeZoneEntry> _tzEntries = new List<TimeZoneEntry>();
+
+        private ModernComboBox _cmbTimeZone;
+        private Label _lblInternetClock;
+        private Label _lblInternetDate;
+        private Label _lblSyncStatus;
+        private Label _lblPcCompare;
+        private Label _lblDriftVerdict;
+        private Label _lblFeedback;
+        private ModernButton _btnRecheck;
+        private ModernButton _btnSyncPc;
+        private ModernButton _btnConfirm;
+        private ModernButton _btnCancel;
+        private System.Windows.Forms.Timer _clockTimer;
+        private Icon _dialogIcon;
+        private bool _recheckBusy;
+
+        public TimeVerificationDialog(string currentTimeZoneId, bool isPromptAfterDriftOrFirstRun)
+            : base(false, false, false, true)
+        {
+            _isPromptAfterDriftOrFirstRun = isPromptAfterDriftOrFirstRun;
+            SelectedTimeZoneId = !string.IsNullOrEmpty(currentTimeZoneId)
+                ? currentTimeZoneId
+                : TimeZoneInfo.Local.Id;
+
+            Text = "Verify Internet Time & Timezone";
+            Size = new Size(600, 560);
+            StartPosition = FormStartPosition.CenterParent;
+
+            _dialogIcon = UiTheme.CreateAppIcon(false, 32);
+            Icon = _dialogIcon;
+            RefreshChromeIcon(_dialogIcon);
+
+            BuildLayout();
+
+            _clockTimer = new System.Windows.Forms.Timer { Interval = 500 };
+            _clockTimer.Tick += delegate { RefreshLiveReadout(); };
+            _clockTimer.Start();
+
+            Shown += delegate
+            {
+                RefreshLiveReadout();
+                // Always perform a fresh internet recheck when the dialog opens so the user verifies live internet time.
+                StartAsyncRecheck();
+            };
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            if (_clockTimer != null)
+            {
+                _clockTimer.Stop();
+                _clockTimer.Dispose();
+                _clockTimer = null;
+            }
+            if (_dialogIcon != null)
+            {
+                try { _dialogIcon.Dispose(); } catch { }
+                _dialogIcon = null;
+            }
+            base.OnFormClosed(e);
+        }
+
+        private void BuildLayout()
+        {
+            Panel content = new Panel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = UiTheme.BgCanvas,
+                Padding = new Padding(24, 12, 24, 16)
+            };
+
+            Label lblHead = new Label
+            {
+                Text = _isPromptAfterDriftOrFirstRun
+                    ? "Confirm Internet Time & Timezone"
+                    : "Internet Time & Timezone Verification",
+                Font = UiTheme.FontTitle,
+                ForeColor = UiTheme.TextPrimary,
+                Location = new Point(24, 10),
+                Size = new Size(540, 28)
+            };
+
+            Label lblSub = new Label
+            {
+                Text = "UltimateAlarm fetches real time directly from the internet instead of copying your PC's CMOS clock. Select your timezone, recheck the time, and confirm it is correct.",
+                Font = UiTheme.FontSmall,
+                ForeColor = UiTheme.TextSecondary,
+                Location = new Point(24, 40),
+                Size = new Size(544, 34)
+            };
+
+            // Step 1: Timezone selector
+            Label lblTz = new Label
+            {
+                Text = "1. Select Your Timezone",
+                Font = UiTheme.FontSubTitle,
+                ForeColor = UiTheme.TextPrimary,
+                Location = new Point(24, 84),
+                AutoSize = true
+            };
+
+            _cmbTimeZone = new ModernComboBox
+            {
+                Location = new Point(24, 110),
+                Size = new Size(544, 34)
+            };
+
+            List<TimeZoneInfo> allZones = new List<TimeZoneInfo>(TimeZoneInfo.GetSystemTimeZones());
+            allZones.Sort(delegate(TimeZoneInfo a, TimeZoneInfo b)
+            {
+                int cmp = a.BaseUtcOffset.CompareTo(b.BaseUtcOffset);
+                return cmp != 0 ? cmp : string.Compare(a.DisplayName, b.DisplayName, StringComparison.OrdinalIgnoreCase);
+            });
+
+            int selectedIdx = 0;
+            for (int i = 0; i < allZones.Count; i++)
+            {
+                TimeZoneEntry entry = new TimeZoneEntry
+                {
+                    Id = allZones[i].Id,
+                    Display = allZones[i].DisplayName
+                };
+                _tzEntries.Add(entry);
+                int idx = _cmbTimeZone.AddItem(entry);
+                if (string.Equals(entry.Id, SelectedTimeZoneId, StringComparison.OrdinalIgnoreCase))
+                {
+                    selectedIdx = idx;
+                }
+            }
+            if (_tzEntries.Count > 0)
+            {
+                _cmbTimeZone.SelectedIndex = selectedIdx;
+            }
+            _cmbTimeZone.SelectedIndexChanged += delegate
+            {
+                TimeZoneEntry sel = _cmbTimeZone.SelectedItem as TimeZoneEntry;
+                if (sel != null)
+                {
+                    SelectedTimeZoneId = sel.Id;
+                    RefreshLiveReadout();
+                }
+            };
+
+            // Step 2: Live Internet Clock card
+            CardPanel cardInternet = new CardPanel
+            {
+                Location = new Point(24, 158),
+                Size = new Size(544, 128),
+                Padding = new Padding(18, 12, 18, 12)
+            };
+
+            Label lblNetTitle = new Label
+            {
+                Text = "2. Live Internet Time (Selected Timezone)",
+                Font = UiTheme.FontSmallBold,
+                ForeColor = UiTheme.TextSecondary,
+                Location = new Point(18, 12),
+                AutoSize = true
+            };
+
+            _lblInternetClock = new Label
+            {
+                Text = "--:--:--",
+                Font = UiTheme.FontClockHero,
+                ForeColor = UiTheme.TextPrimary,
+                Location = new Point(16, 36),
+                Size = new Size(210, 42),
+                UseMnemonic = false
+            };
+
+            _lblInternetDate = new Label
+            {
+                Text = "Checking internet time...",
+                Font = UiTheme.FontSubTitle,
+                ForeColor = UiTheme.TextSecondary,
+                Location = new Point(226, 48),
+                Size = new Size(300, 24),
+                UseMnemonic = false
+            };
+
+            _lblSyncStatus = new Label
+            {
+                Text = "Contacting internet time servers (NTP / HTTPS)...",
+                Font = UiTheme.FontSmall,
+                ForeColor = UiTheme.AccentPrimary,
+                Location = new Point(18, 92),
+                Size = new Size(508, 22),
+                AutoEllipsis = true,
+                UseMnemonic = false
+            };
+
+            cardInternet.Controls.AddRange(new Control[] { lblNetTitle, _lblInternetClock, _lblInternetDate, _lblSyncStatus });
+
+            // Step 3: PC CMOS clock comparison card
+            CardPanel cardCompare = new CardPanel
+            {
+                Location = new Point(24, 298),
+                Size = new Size(544, 88),
+                Padding = new Padding(18, 12, 18, 12)
+            };
+
+            Label lblCmpTitle = new Label
+            {
+                Text = "3. PC Hardware / CMOS Clock Check",
+                Font = UiTheme.FontSmallBold,
+                ForeColor = UiTheme.TextSecondary,
+                Location = new Point(18, 10),
+                AutoSize = true
+            };
+
+            _lblPcCompare = new Label
+            {
+                Text = "PC Clock: --",
+                Font = UiTheme.FontBody,
+                ForeColor = UiTheme.TextPrimary,
+                Location = new Point(18, 32),
+                Size = new Size(508, 22),
+                UseMnemonic = false
+            };
+
+            _lblDriftVerdict = new Label
+            {
+                Text = "Waiting for internet verification...",
+                Font = UiTheme.FontSmallBold,
+                ForeColor = UiTheme.TextMuted,
+                Location = new Point(18, 56),
+                Size = new Size(508, 22),
+                AutoEllipsis = true,
+                UseMnemonic = false
+            };
+
+            cardCompare.Controls.AddRange(new Control[] { lblCmpTitle, _lblPcCompare, _lblDriftVerdict });
+
+            // Feedback line & confirmation question
+            _lblFeedback = new Label
+            {
+                Text = "Verify that the live internet time above matches your real local time, then click Confirm.",
+                Font = UiTheme.FontSmall,
+                ForeColor = UiTheme.TextSecondary,
+                Location = new Point(24, 398),
+                Size = new Size(544, 34),
+                UseMnemonic = false
+            };
+
+            // Action buttons
+            _btnRecheck = new ModernButton
+            {
+                Text = "Recheck Internet Time",
+                Tone = ButtonTone.Secondary,
+                Location = new Point(24, 444),
+                Size = new Size(176, 36)
+            };
+            _btnRecheck.Click += delegate { StartAsyncRecheck(); };
+
+            _btnSyncPc = new ModernButton
+            {
+                Text = "Sync PC Clock",
+                Tone = ButtonTone.Secondary,
+                Location = new Point(208, 444),
+                Size = new Size(134, 36)
+            };
+            _btnSyncPc.Click += delegate { SyncPcClockClicked(); };
+
+            _btnCancel = new ModernButton
+            {
+                Text = "Later",
+                Tone = ButtonTone.Ghost,
+                Location = new Point(350, 444),
+                Size = new Size(76, 36)
+            };
+            _btnCancel.Click += delegate
+            {
+                ConfirmedByUser = false;
+                DialogResult = DialogResult.Cancel;
+                Close();
+            };
+
+            _btnConfirm = new ModernButton
+            {
+                Text = "Confirm Time",
+                Tone = ButtonTone.Primary,
+                Location = new Point(432, 444),
+                Size = new Size(136, 36)
+            };
+            _btnConfirm.Click += delegate { ConfirmClicked(); };
+
+            content.Controls.AddRange(new Control[]
+            {
+                lblHead, lblSub, lblTz, _cmbTimeZone,
+                cardInternet, cardCompare, _lblFeedback,
+                _btnRecheck, _btnSyncPc, _btnCancel, _btnConfirm
+            });
+
+            BodyHost.Controls.Add(content);
+            AcceptButton = _btnConfirm;
+            CancelButton = _btnCancel;
+        }
+
+        private void StartAsyncRecheck()
+        {
+            if (_recheckBusy) return;
+            _recheckBusy = true;
+            _btnRecheck.Enabled = false;
+            _btnRecheck.Text = "Rechecking...";
+            _lblSyncStatus.Text = "Fetching fresh UTC time from internet (NTP / HTTPS)...";
+            _lblSyncStatus.ForeColor = UiTheme.AccentPrimary;
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                bool ok = false;
+                string src = "";
+                string err = "";
+
+                // Ask service to sync first so both service and UI share the latest internet anchor.
+                ServiceStatusResponse svcResp = IpcProtocol.SendRequest(new IpcRequest { Command = "SYNC_TIME" }, 4500);
+                if (svcResp != null && svcResp.TimeSync != null && svcResp.TimeSync.IsInternetSynced)
+                {
+                    DateTime svcUtc;
+                    DateTime svcLast;
+                    if (DateTime.TryParseExact(svcResp.TimeSync.CurrentUtcIso, "yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out svcUtc))
+                    {
+                        DateTime.TryParseExact(svcResp.TimeSync.LastSyncUtcIso, "yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out svcLast);
+                        TrustedClock.ApplyExternalAnchor(svcUtc, svcResp.TimeSync.SyncSource, svcLast);
+                        ok = true;
+                        src = svcResp.TimeSync.SyncSource;
+                    }
+                }
+
+                // Also sync directly from UI if service was offline or failed.
+                if (!ok)
+                {
+                    ok = TrustedClock.SyncFromInternet(3500, out src, out err);
+                }
+
+                try
+                {
+                    if (!IsDisposed && IsHandleCreated)
+                    {
+                        BeginInvoke((Action)delegate
+                        {
+                            _recheckBusy = false;
+                            _btnRecheck.Enabled = true;
+                            _btnRecheck.Text = "Recheck Internet Time";
+                            if (ok)
+                            {
+                                _lblFeedback.Text = "Internet time rechecked successfully. Please confirm the time shown above matches your real local time.";
+                                _lblFeedback.ForeColor = UiTheme.SuccessGreen;
+                            }
+                            else
+                            {
+                                _lblFeedback.Text = "Could not reach internet time servers (" + (string.IsNullOrEmpty(err) ? "offline" : err) + "). Connect to the internet and click Recheck.";
+                                _lblFeedback.ForeColor = UiTheme.DangerRed;
+                            }
+                            RefreshLiveReadout();
+                        });
+                    }
+                }
+                catch { }
+            });
+        }
+
+        private void RefreshLiveReadout()
+        {
+            TimeZoneInfo tz = TrustedClock.ResolveTimeZone(SelectedTimeZoneId);
+            bool synced = TrustedClock.IsInternetSynced;
+            DateTime pcNow = DateTime.Now;
+
+            _lblPcCompare.Text = string.Format(
+                CultureInfo.InvariantCulture,
+                "PC Clock: {0:HH:mm:ss}   ({0:ddd, MMM dd, yyyy})",
+                pcNow);
+
+            if (synced)
+            {
+                DateTime internetNow = TrustedClock.GetNow(SelectedTimeZoneId);
+                _lblInternetClock.Text = internetNow.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+                _lblInternetClock.ForeColor = UiTheme.TextPrimary;
+                _lblInternetDate.Text = internetNow.ToString("dddd, MMM dd, yyyy", CultureInfo.InvariantCulture);
+                _lblSyncStatus.Text = "Verified via " + TrustedClock.SyncSource + "  ·  " + tz.Id;
+                _lblSyncStatus.ForeColor = UiTheme.SuccessGreen;
+
+                double drift = (internetNow - pcNow).TotalSeconds;
+                if (Math.Abs(drift) >= 60.0)
+                {
+                    _lblDriftVerdict.Text = "PC clock is WRONG (" + TrustedClock.FormatDriftHuman(drift) + ") — Alarm is using Internet Time!";
+                    _lblDriftVerdict.ForeColor = UiTheme.WarnAmber;
+                }
+                else if (Math.Abs(drift) >= 5.0)
+                {
+                    _lblDriftVerdict.Text = "Minor PC clock drift (" + TrustedClock.FormatDriftHuman(drift) + ") — Alarm uses Internet Time.";
+                    _lblDriftVerdict.ForeColor = UiTheme.TextSecondary;
+                }
+                else
+                {
+                    _lblDriftVerdict.Text = "PC clock matches verified internet time.";
+                    _lblDriftVerdict.ForeColor = UiTheme.SuccessGreen;
+                }
+                _btnConfirm.Enabled = true;
+            }
+            else
+            {
+                _lblInternetClock.Text = "OFFLINE";
+                _lblInternetClock.ForeColor = UiTheme.DangerRed;
+                _lblInternetDate.Text = "Not verified yet";
+                _lblSyncStatus.Text = _recheckBusy
+                    ? "Contacting internet time servers (NTP / HTTPS)..."
+                    : ("Unable to sync internet time: " + (string.IsNullOrEmpty(TrustedClock.LastError) ? "No internet connection" : TrustedClock.LastError));
+                _lblSyncStatus.ForeColor = _recheckBusy ? UiTheme.AccentPrimary : UiTheme.DangerRed;
+                _lblDriftVerdict.Text = TrustedClock.IsPcClockLikelyDeadCmos()
+                    ? "PC CMOS clock looks invalid! Connect to internet and click Recheck."
+                    : "PC clock cannot be verified until internet time is fetched.";
+                _lblDriftVerdict.ForeColor = UiTheme.WarnAmber;
+            }
+        }
+
+        private void SyncPcClockClicked()
+        {
+            if (!TrustedClock.IsInternetSynced)
+            {
+                _lblFeedback.Text = "Recheck internet time first before syncing the Windows PC clock.";
+                _lblFeedback.ForeColor = UiTheme.WarnAmber;
+                return;
+            }
+
+            ServiceStatusResponse resp = IpcProtocol.SendRequest(new IpcRequest { Command = "SYNC_PC_CLOCK" }, 3000);
+            if (resp != null && resp.Success)
+            {
+                _lblFeedback.Text = "Windows PC system clock updated to verified internet time!";
+                _lblFeedback.ForeColor = UiTheme.SuccessGreen;
+                RefreshLiveReadout();
+                return;
+            }
+
+            string err;
+            if (TrustedClock.TrySyncWindowsClock(out err))
+            {
+                _lblFeedback.Text = "Windows PC system clock updated to verified internet time!";
+                _lblFeedback.ForeColor = UiTheme.SuccessGreen;
+                RefreshLiveReadout();
+            }
+            else
+            {
+                string msg = (resp != null && !string.IsNullOrEmpty(resp.Error)) ? resp.Error : err;
+                _lblFeedback.Text = "Could not update Windows PC clock (" + msg + "). The alarm still uses Internet Time safely.";
+                _lblFeedback.ForeColor = UiTheme.WarnAmber;
+            }
+        }
+
+        private void ConfirmClicked()
+        {
+            if (!TrustedClock.IsInternetSynced)
+            {
+                DialogResult warn = MessageBox.Show(
+                    this,
+                    "Internet time has not been verified yet. UltimateAlarm will NOT trust a wrong PC clock until internet time is reached.\r\n\r\nSave your selected timezone anyway?",
+                    "Internet Time Not Verified",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning);
+                if (warn != DialogResult.Yes)
+                {
+                    return;
+                }
+            }
+
+            TimeZoneEntry sel = _cmbTimeZone.SelectedItem as TimeZoneEntry;
+            if (sel != null)
+            {
+                SelectedTimeZoneId = sel.Id;
+            }
+            ConfirmedByUser = TrustedClock.IsInternetSynced;
+            DialogResult = DialogResult.OK;
+            Close();
         }
     }
 }

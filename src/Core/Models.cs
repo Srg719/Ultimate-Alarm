@@ -359,6 +359,31 @@ namespace UltimateAlarm.Core
         [DataMember]
         public string UiTheme { get; set; }
 
+        /// <summary>
+        /// Windows TimeZoneInfo ID chosen by the user (e.g. "Bangladesh Standard Time").
+        /// Empty means not yet chosen/confirmed.
+        /// </summary>
+        [DataMember]
+        public string TimeZoneId { get; set; }
+
+        /// <summary>
+        /// True once the user has explicitly confirmed the timezone and verified internet time.
+        /// </summary>
+        [DataMember]
+        public bool TimeVerifiedByUser { get; set; }
+
+        /// <summary>
+        /// UTC timestamp (yyyy-MM-ddTHH:mm:ss) of the last user time confirmation.
+        /// </summary>
+        [DataMember]
+        public string LastUserVerifiedUtcIso { get; set; }
+
+        /// <summary>
+        /// When true, prefer internet-synced monotonic time over the local PC CMOS clock.
+        /// </summary>
+        [DataMember]
+        public bool RequireInternetTime { get; set; }
+
         [DataMember]
         public List<AlarmItem> Alarms { get; set; }
 
@@ -389,6 +414,10 @@ namespace UltimateAlarm.Core
             EnableTaskSchedulerWakeBackup = true;
             PreWakeOffsetSeconds = 15;
             UiTheme = "Default";
+            TimeZoneId = "";
+            TimeVerifiedByUser = false;
+            LastUserVerifiedUtcIso = "";
+            RequireInternetTime = true;
             Alarms = new List<AlarmItem>();
         }
     }
@@ -596,6 +625,49 @@ namespace UltimateAlarm.Core
     }
 
     [DataContract]
+    public class TimeSyncSnapshot
+    {
+        [DataMember]
+        public bool IsInternetSynced { get; set; }
+
+        [DataMember]
+        public string SyncSource { get; set; }
+
+        [DataMember]
+        public string TimeZoneId { get; set; }
+
+        [DataMember]
+        public string TimeZoneDisplayName { get; set; }
+
+        [DataMember]
+        public bool HasUserSelectedTimeZone { get; set; }
+
+        [DataMember]
+        public string CurrentTimeIso { get; set; }
+
+        [DataMember]
+        public string CurrentUtcIso { get; set; }
+
+        [DataMember]
+        public string LastSyncUtcIso { get; set; }
+
+        [DataMember]
+        public double PcClockDriftSeconds { get; set; }
+
+        [DataMember]
+        public bool PcClockSuspect { get; set; }
+
+        [DataMember]
+        public bool TimeVerifiedByUser { get; set; }
+
+        [DataMember]
+        public string LastUserVerifiedUtcIso { get; set; }
+
+        [DataMember]
+        public string LastError { get; set; }
+    }
+
+    [DataContract]
     public class ServiceStatusResponse
     {
         [DataMember]
@@ -621,6 +693,9 @@ namespace UltimateAlarm.Core
 
         [DataMember]
         public WakeDiagnostics Diagnostics { get; set; }
+
+        [DataMember]
+        public TimeSyncSnapshot TimeSync { get; set; }
     }
 
     [DataContract]

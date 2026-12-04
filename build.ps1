@@ -29,6 +29,7 @@ $CoreSources = @(
     (Join-Path $Root "src\Core\Models.cs"),
     (Join-Path $Root "src\Core\AlarmStore.cs"),
     (Join-Path $Root "src\Core\NativeMethods.cs"),
+    (Join-Path $Root "src\Core\TimeSyncManager.cs"),
     (Join-Path $Root "src\Core\AudioRouter.cs"),
     (Join-Path $Root "src\Core\SecurityHelper.cs"),
     (Join-Path $Root "src\Core\PowerWakeManager.cs"),

@@ -977,7 +977,7 @@ namespace UltimateAlarm.UI
                         else
                         {
                             alarm.DaysOfWeek = new int[0];
-                            alarm.EnsureOneShotDate(DateTime.Now);
+                            alarm.EnsureOneShotDate(TrustedClock.GetNow(cfg.TimeZoneId));
                         }
                         cfg.Alarms.Add(alarm);
                         AppendLog(string.Format("      Armed initial alarm: {0:00}:{1:00} ({2}) [{3}]", alarm.Hour, alarm.Minute, alarm.FormatDays(), alarm.Label));

@@ -30,33 +30,53 @@ namespace UltimateAlarm.Core
         private IntPtr _waitableTimer = IntPtr.Zero;
         private string _armedTimerIso = "";
         private string _armedTaskIso = "";
+        private DateTime _armedOsTargetLocal = DateTime.MinValue;
+        private DateTime _armedTaskOsTargetLocal = DateTime.MinValue;
 
         public void ArmWakeTimer(DateTime? nextWakeLocal, int preWakeSeconds, bool syncTaskBackup)
         {
-            if (!nextWakeLocal.HasValue)
+            ArmWakeTimer(nextWakeLocal, DateTime.Now, preWakeSeconds, syncTaskBackup);
+        }
+
+        /// <summary>
+        /// Arms the Windows RTC wake timer using relative delay (nextWakeTrusted - trustedNow),
+        /// so wake-from-sleep stays accurate even when the PC's CMOS battery is dead and the OS clock is wrong.
+        /// </summary>
+        public void ArmWakeTimer(DateTime? nextWakeTrusted, DateTime trustedNow, int preWakeSeconds, bool syncTaskBackup)
+        {
+            if (!nextWakeTrusted.HasValue)
             {
                 DisarmWakeTimer(syncTaskBackup);
                 return;
             }
 
-            DateTime wakeTarget = nextWakeLocal.Value.AddSeconds(-Math.Max(0, Math.Min(300, preWakeSeconds)));
-            if (wakeTarget <= DateTime.Now.AddSeconds(2))
+            int preWake = Math.Max(0, Math.Min(300, preWakeSeconds));
+            TimeSpan delay = (nextWakeTrusted.Value - trustedNow) - TimeSpan.FromSeconds(preWake);
+            if (delay.TotalSeconds < 2.0)
             {
-                wakeTarget = DateTime.Now.AddSeconds(2);
+                delay = TimeSpan.FromSeconds(2.0);
             }
 
-            string targetKey = wakeTarget.ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture);
-            if (!string.Equals(_armedTimerIso, targetKey, StringComparison.Ordinal))
+            DateTime wakeTargetOsLocal = DateTime.Now.Add(delay);
+            DateTime wakeTargetOsUtc = DateTime.UtcNow.Add(delay);
+            string trustedKey = nextWakeTrusted.Value.AddSeconds(-preWake).ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture);
+
+            bool timerNeedsRearm = !string.Equals(_armedTimerIso, trustedKey, StringComparison.Ordinal)
+                || _armedOsTargetLocal == DateTime.MinValue
+                || Math.Abs((wakeTargetOsLocal - _armedOsTargetLocal).TotalSeconds) >= 5.0;
+
+            if (timerNeedsRearm)
             {
                 EnsureTimerHandle();
                 if (_waitableTimer != IntPtr.Zero)
                 {
-                    long dueFileTime = wakeTarget.ToUniversalTime().ToFileTimeUtc();
+                    long dueFileTime = wakeTargetOsUtc.ToFileTimeUtc();
                     bool ok = NativeMethods.SetWaitableTimer(_waitableTimer, ref dueFileTime, 0, IntPtr.Zero, IntPtr.Zero, true);
                     if (ok)
                     {
-                        _armedTimerIso = targetKey;
-                        AppLogger.Info("PowerWake", "Armed kernel RTC WaitableTimer (fResume=true) for " + targetKey);
+                        _armedTimerIso = trustedKey;
+                        _armedOsTargetLocal = wakeTargetOsLocal;
+                        AppLogger.Info("PowerWake", "Armed kernel RTC WaitableTimer (fResume=true) for trusted=" + trustedKey + " (delay=" + (int)delay.TotalSeconds + "s)");
                     }
                     else
                     {
@@ -65,17 +85,23 @@ namespace UltimateAlarm.Core
                 }
             }
 
-            if (syncTaskBackup && !string.Equals(_armedTaskIso, targetKey, StringComparison.Ordinal))
+            bool taskNeedsRearm = !string.Equals(_armedTaskIso, trustedKey, StringComparison.Ordinal)
+                || _armedTaskOsTargetLocal == DateTime.MinValue
+                || Math.Abs((wakeTargetOsLocal - _armedTaskOsTargetLocal).TotalSeconds) >= 15.0;
+
+            if (syncTaskBackup && taskNeedsRearm)
             {
                 string err;
-                if (UpsertBackupScheduledTask(wakeTarget, out err))
+                if (UpsertBackupScheduledTask(wakeTargetOsLocal, out err))
                 {
-                    _armedTaskIso = targetKey;
+                    _armedTaskIso = trustedKey;
+                    _armedTaskOsTargetLocal = wakeTargetOsLocal;
                 }
                 else if (!string.IsNullOrEmpty(err))
                 {
                     AppLogger.Warn("PowerWake", "Backup Scheduled Task sync skipped/failed: " + err);
-                    _armedTaskIso = targetKey;
+                    _armedTaskIso = trustedKey;
+                    _armedTaskOsTargetLocal = wakeTargetOsLocal;
                 }
             }
         }
@@ -86,11 +112,13 @@ namespace UltimateAlarm.Core
             {
                 NativeMethods.CancelWaitableTimer(_waitableTimer);
                 _armedTimerIso = "";
+                _armedOsTargetLocal = DateTime.MinValue;
             }
             if (removeTaskBackup && !string.IsNullOrEmpty(_armedTaskIso))
             {
                 DeleteBackupScheduledTask();
                 _armedTaskIso = "";
+                _armedTaskOsTargetLocal = DateTime.MinValue;
             }
         }
 

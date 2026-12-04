@@ -262,7 +262,7 @@ namespace UltimateAlarm.Core
                         cfg.AlarmVolumePercent = cfg.AlarmVolumePercent <= 0
                             ? AudioRouter.DefaultVolumePercent
                             : AudioRouter.ClampVolumePercent(cfg.AlarmVolumePercent);
-                        DateTime now = DateTime.Now;
+                        DateTime now = TrustedClock.GetNow(cfg.TimeZoneId);
                         for (int i = 0; i < cfg.Alarms.Count; i++)
                         {
                             if (cfg.Alarms[i].DaysOfWeek == null)

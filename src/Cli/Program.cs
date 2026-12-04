@@ -63,6 +63,8 @@ namespace UltimateAlarm.Cli
                         return CmdPresets();
                     case "theme":
                         return CmdTheme(args);
+                    case "time":
+                        return CmdTime(args);
                     case "test-ring":
                         return CmdTestRing(args);
                     case "ensure-service":
@@ -261,7 +263,8 @@ namespace UltimateAlarm.Cli
                     }
                     if (item.IsOneShot())
                     {
-                        item.EnsureOneShotDate(DateTime.Now);
+                        TrustedClock.SyncFromInternet();
+                        item.EnsureOneShotDate(TrustedClock.GetNow(cfg.TimeZoneId));
                     }
                     cfg.Alarms.Add(item);
                 }
@@ -534,7 +537,10 @@ namespace UltimateAlarm.Cli
 
             if (item.IsOneShot())
             {
-                item.EnsureOneShotDate(DateTime.Now);
+                AlarmStore tzStore = new AlarmStore();
+                AlarmConfig tzCfg = tzStore.LoadConfig();
+                TrustedClock.SyncFromInternet();
+                item.EnsureOneShotDate(TrustedClock.GetNow(tzCfg.TimeZoneId));
             }
 
             IpcRequest req = new IpcRequest { Command = "ADD_OR_UPDATE_ALARM", Alarm = item };
@@ -895,6 +901,112 @@ namespace UltimateAlarm.Cli
             }
         }
 
+        private static int CmdTime(string[] args)
+        {
+            AlarmStore store = new AlarmStore();
+            AlarmConfig cfg = store.LoadConfig();
+
+            string setTz = null;
+            bool confirm = false;
+            bool syncPc = false;
+            for (int i = 1; i < args.Length; i++)
+            {
+                if (string.Equals(args[i], "--tz", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                {
+                    setTz = args[++i];
+                }
+                else if (string.Equals(args[i], "--confirm", StringComparison.OrdinalIgnoreCase))
+                {
+                    confirm = true;
+                }
+                else if (string.Equals(args[i], "--sync-pc", StringComparison.OrdinalIgnoreCase))
+                {
+                    syncPc = true;
+                }
+            }
+
+            if (!string.IsNullOrEmpty(setTz))
+            {
+                try
+                {
+                    TimeZoneInfo valid = TimeZoneInfo.FindSystemTimeZoneById(setTz);
+                    setTz = valid.Id;
+                }
+                catch
+                {
+                    Console.Error.WriteLine("Unknown Windows TimeZone ID: " + setTz);
+                    Console.Error.WriteLine("Example: \"Bangladesh Standard Time\" or \"UTC\"");
+                    return 1;
+                }
+            }
+
+            string src;
+            string err;
+            bool synced = TrustedClock.SyncFromInternet(3500, out src, out err);
+
+            string activeTz = !string.IsNullOrEmpty(setTz) ? setTz : (!string.IsNullOrEmpty(cfg.TimeZoneId) ? cfg.TimeZoneId : TimeZoneInfo.Local.Id);
+            TimeZoneInfo tz = TrustedClock.ResolveTimeZone(activeTz);
+
+            if (!string.IsNullOrEmpty(setTz) || confirm)
+            {
+                bool verifiedFlag = confirm && synced;
+                ServiceStatusResponse ipcResp = IpcProtocol.SendRequest(new IpcRequest
+                {
+                    Command = "SET_TIME_CONFIG",
+                    StringParam = tz.Id,
+                    BoolFlag = verifiedFlag
+                }, 1500);
+                if (ipcResp == null || !ipcResp.Success)
+                {
+                    cfg.TimeZoneId = tz.Id;
+                    cfg.TimeVerifiedByUser = verifiedFlag;
+                    if (verifiedFlag)
+                    {
+                        cfg.LastUserVerifiedUtcIso = TrustedClock.GetUtcNow().ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture);
+                    }
+                    store.SaveConfig(cfg);
+                }
+            }
+
+            // Also ask running service to sync its own TrustedClock
+            IpcProtocol.SendRequest(new IpcRequest { Command = "SYNC_TIME" }, 3500);
+
+            if (syncPc)
+            {
+                ServiceStatusResponse pcResp = IpcProtocol.SendRequest(new IpcRequest { Command = "SYNC_PC_CLOCK" }, 3000);
+                if (pcResp != null && pcResp.Success)
+                {
+                    Console.WriteLine("Windows PC system clock updated via service.");
+                }
+                else
+                {
+                    string pcErr;
+                    if (TrustedClock.TrySyncWindowsClock(out pcErr))
+                    {
+                        Console.WriteLine("Windows PC system clock updated directly.");
+                    }
+                    else
+                    {
+                        Console.WriteLine("Could not update Windows PC clock: " + ((pcResp != null && !string.IsNullOrEmpty(pcResp.Error)) ? pcResp.Error : pcErr));
+                    }
+                }
+            }
+
+            Console.WriteLine("Internet Synced : " + (synced ? "YES" : "NO (" + err + ")"));
+            Console.WriteLine("Time Source     : " + TrustedClock.SyncSource);
+            Console.WriteLine("Timezone        : " + tz.DisplayName + " [" + tz.Id + "]");
+            DateTime trustedNow = TrustedClock.GetNow(tz.Id);
+            DateTime pcNow = DateTime.Now;
+            Console.WriteLine("Internet Time   : " + trustedNow.ToString("yyyy-MM-dd HH:mm:ss (dddd)", CultureInfo.InvariantCulture));
+            Console.WriteLine("PC CMOS Clock   : " + pcNow.ToString("yyyy-MM-dd HH:mm:ss (dddd)", CultureInfo.InvariantCulture));
+            if (synced)
+            {
+                double drift = (trustedNow - pcNow).TotalSeconds;
+                Console.WriteLine("PC Clock Drift  : " + TrustedClock.FormatDriftHuman(drift) + " (" + Math.Round(drift, 1) + "s)");
+            }
+            return synced ? 0 : 1;
+        }
+
         private static string ReadMaskedInput()
         {
             StringBuilder sb = new StringBuilder();
@@ -935,6 +1047,7 @@ namespace UltimateAlarm.Cli
             Console.WriteLine("         [--sound <preset>] [--wav <local.wav>] [--challenge None|Math|TypeCode|Pin] [--volume 30-100]");
             Console.WriteLine("  ua presets                                 List all 11 built-in ringtones");
             Console.WriteLine("  ua theme <Default|MoreDark|UltimateDark|Neon>");
+            Console.WriteLine("  ua time [--tz \"<TimeZoneId>\"] [--confirm] [--sync-pc]  Recheck & verify internet time");
             Console.WriteLine("  ua enable <id> | disable <id> | remove <id>");
             Console.WriteLine("  ua pin-speaker <deviceId|auto>");
             Console.WriteLine("  ua volume <30-100>                         Set default volume (min 30%)");

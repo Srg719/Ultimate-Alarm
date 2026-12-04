@@ -37,6 +37,10 @@ namespace UltimateAlarm.UI
         private string _lastDevicesSignature = "";
         private string _activeChallengeOccurrence = "";
         private RingChallengeForm _challengeForm;
+        private bool _timeVerifiedThisBoot;
+        private bool _startupTimePromptShown;
+        private int _uiTimeSyncInProgress;
+        private int _uiTimeSyncTickCounter;
 
         // Integrated Title Bar indicators
         private StatusPill _pillService;
@@ -44,6 +48,8 @@ namespace UltimateAlarm.UI
         private StatusPill _pillSpeaker;
         private Panel _ringAlertStrip;
         private Label _lblRingAlert;
+        private Panel _timeWarningStrip;
+        private Label _lblTimeWarning;
 
         // Sidebar & Navigation
         private Panel _sidebarPanel;
@@ -65,8 +71,10 @@ namespace UltimateAlarm.UI
         private Panel _heroActions;
         private Label _lblHeroClock;
         private Label _lblHeroDate;
+        private Label _lblTimeSyncBadge;
         private Label _lblNextAlarm;
         private ModernButton _btnHeroStop;
+        private ModernButton _btnVerifyTime;
         private Label _lblAlarmsSectionTitle;
         private Panel _alarmsListHost;
 
@@ -153,11 +161,23 @@ namespace UltimateAlarm.UI
                 }
                 UpdateClockAndCountdown();
                 _diagCounter++;
+                _uiTimeSyncTickCounter++;
+                if (!TrustedClock.IsInternetSynced && _uiTimeSyncTickCounter % 15 == 0)
+                {
+                    TriggerUiInternetTimeSync();
+                }
+                else if (TrustedClock.IsInternetSynced && _uiTimeSyncTickCounter % 1800 == 0)
+                {
+                    TriggerUiInternetTimeSync();
+                }
                 RefreshFromService(_diagCounter % 60 == 0);
+                MaybePromptTimeVerification();
             };
             _pollTimer.Start();
 
+            TriggerUiInternetTimeSync();
             RefreshFromService(true);
+            Shown += delegate { MaybePromptTimeVerification(); };
         }
 
         protected override void SetVisibleCore(bool value)
@@ -235,6 +255,7 @@ namespace UltimateAlarm.UI
             WindowState = FormWindowState.Normal;
             Activate();
             RefreshFromService(true);
+            MaybePromptTimeVerification();
         }
 
         private void BuildUi()
@@ -327,6 +348,47 @@ namespace UltimateAlarm.UI
             btnOpenChallenge.Click += delegate { OpenOrFocusChallenge(); };
             _ringAlertStrip.Controls.Add(_lblRingAlert);
             _ringAlertStrip.Controls.Add(btnOpenChallenge);
+
+            // Internet Time / CMOS Drift Warning Strip (hidden once internet time & timezone are verified)
+            _timeWarningStrip = new Panel
+            {
+                Dock = DockStyle.Top,
+                Height = 42,
+                BackColor = Color.FromArgb(46, 34, 14),
+                Visible = false,
+                Padding = new Padding(20, 6, 20, 6)
+            };
+            _timeWarningStrip.Paint += delegate(object s, PaintEventArgs e)
+            {
+                using (SolidBrush br = new SolidBrush(UiTheme.WarnAmber))
+                {
+                    e.Graphics.FillRectangle(br, 0, 0, 4, _timeWarningStrip.Height);
+                }
+                using (Pen p = new Pen(Color.FromArgb(110, 82, 28), 1f))
+                {
+                    e.Graphics.DrawLine(p, 0, _timeWarningStrip.Height - 1, _timeWarningStrip.Width, _timeWarningStrip.Height - 1);
+                }
+            };
+            _lblTimeWarning = new Label
+            {
+                Dock = DockStyle.Fill,
+                Font = UiTheme.FontBodyBold,
+                ForeColor = UiTheme.WarnAmber,
+                TextAlign = ContentAlignment.MiddleLeft,
+                AutoEllipsis = true,
+                UseMnemonic = false,
+                Text = "Internet time & timezone not yet verified — click Verify Time to confirm."
+            };
+            ModernButton btnBannerVerify = new ModernButton
+            {
+                Dock = DockStyle.Right,
+                Width = 176,
+                Text = "Verify & Recheck Time",
+                Tone = ButtonTone.Primary
+            };
+            btnBannerVerify.Click += delegate { OpenTimeVerificationDialog(false); };
+            _timeWarningStrip.Controls.Add(_lblTimeWarning);
+            _timeWarningStrip.Controls.Add(btnBannerVerify);
 
             // Left Navigation Sidebar
             _sidebarPanel = new Panel
@@ -503,6 +565,7 @@ namespace UltimateAlarm.UI
             }
 
             BodyHost.Controls.Add(_mainHost);
+            BodyHost.Controls.Add(_timeWarningStrip);
             BodyHost.Controls.Add(_ringAlertStrip);
             BodyHost.Controls.Add(_sidebarPanel);
         }
@@ -536,33 +599,46 @@ namespace UltimateAlarm.UI
             CardPanel heroCard = new CardPanel
             {
                 Dock = DockStyle.Top,
-                Height = 104,
-                Padding = new Padding(22, 16, 20, 16)
+                Height = 122,
+                Padding = new Padding(22, 14, 20, 14)
             };
 
             _lblHeroClock = new Label
             {
-                Location = new Point(22, 16),
+                Location = new Point(22, 12),
                 Size = new Size(154, 38),
                 Font = UiTheme.FontClockHero,
                 ForeColor = UiTheme.TextPrimary,
                 UseMnemonic = false,
-                Text = DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture)
+                Text = TrustedClock.GetNow(GetActiveTimeZoneId()).ToString("HH:mm:ss", CultureInfo.InvariantCulture)
             };
 
             _lblHeroDate = new Label
             {
-                Location = new Point(182, 28),
-                Size = new Size(176, 22),
+                Location = new Point(182, 24),
+                Size = new Size(190, 22),
                 Font = UiTheme.FontSubTitle,
                 ForeColor = UiTheme.TextSecondary,
                 UseMnemonic = false,
-                Text = DateTime.Now.ToString("dddd, MMM dd", CultureInfo.InvariantCulture)
+                Text = TrustedClock.GetNow(GetActiveTimeZoneId()).ToString("dddd, MMM dd", CultureInfo.InvariantCulture)
             };
+
+            _lblTimeSyncBadge = new Label
+            {
+                Location = new Point(24, 56),
+                Size = new Size(340, 20),
+                Font = UiTheme.FontSmallBold,
+                ForeColor = UiTheme.TextMuted,
+                AutoEllipsis = true,
+                UseMnemonic = false,
+                Cursor = Cursors.Hand,
+                Text = "Syncing internet time..."
+            };
+            _lblTimeSyncBadge.Click += delegate { OpenTimeVerificationDialog(false); };
 
             _lblNextAlarm = new Label
             {
-                Location = new Point(24, 64),
+                Location = new Point(24, 82),
                 Size = new Size(340, 22),
                 Font = UiTheme.FontBody,
                 ForeColor = UiTheme.AccentPrimary,
@@ -585,7 +661,7 @@ namespace UltimateAlarm.UI
                 Glyph = UiGlyph.Plus,
                 Tone = ButtonTone.Primary,
                 Size = new Size(118, 34),
-                Location = new Point(0, 18)
+                Location = new Point(0, 14)
             };
             btnAdd.Click += delegate { AddNewAlarm(); };
 
@@ -595,7 +671,7 @@ namespace UltimateAlarm.UI
                 Glyph = UiGlyph.Play,
                 Tone = ButtonTone.Secondary,
                 Size = new Size(110, 34),
-                Location = new Point(126, 18)
+                Location = new Point(126, 14)
             };
             btnTest.Click += delegate { TriggerTestRing(); };
 
@@ -605,12 +681,23 @@ namespace UltimateAlarm.UI
                 Glyph = UiGlyph.Stop,
                 Tone = ButtonTone.Secondary,
                 Size = new Size(138, 34),
-                Location = new Point(244, 18)
+                Location = new Point(244, 14)
             };
+
+            _btnVerifyTime = new ModernButton
+            {
+                Text = "Verify / Recheck Time",
+                Tone = ButtonTone.Secondary,
+                Size = new Size(184, 30),
+                Location = new Point(198, 58)
+            };
+            _btnVerifyTime.Click += delegate { OpenTimeVerificationDialog(false); };
+
             heroCard.Resize += delegate
             {
                 int maxW = Math.Max(200, heroCard.ClientSize.Width - _heroActions.Width - 54);
                 _lblNextAlarm.Width = maxW;
+                _lblTimeSyncBadge.Width = maxW;
             };
             _btnHeroStop.Click += delegate
             {
@@ -623,9 +710,9 @@ namespace UltimateAlarm.UI
                     SendSimpleCommand("DISMISS");
                 }
             };
-            _heroActions.Controls.AddRange(new Control[] { btnAdd, btnTest, _btnHeroStop });
+            _heroActions.Controls.AddRange(new Control[] { btnAdd, btnTest, _btnHeroStop, _btnVerifyTime });
 
-            heroCard.Controls.AddRange(new Control[] { _lblHeroClock, _lblHeroDate, _lblNextAlarm, _heroActions });
+            heroCard.Controls.AddRange(new Control[] { _lblHeroClock, _lblHeroDate, _lblTimeSyncBadge, _lblNextAlarm, _heroActions });
 
             // Section Heading Bar
             Panel secBar = new Panel { Dock = DockStyle.Top, Height = 38, BackColor = UiTheme.BgCanvas };
@@ -1202,11 +1289,213 @@ namespace UltimateAlarm.UI
             }
         }
 
+        private string GetActiveTimeZoneId()
+        {
+            if (_lastStatus != null && _lastStatus.Config != null && !string.IsNullOrEmpty(_lastStatus.Config.TimeZoneId))
+            {
+                return _lastStatus.Config.TimeZoneId;
+            }
+            try
+            {
+                AlarmConfig cfg = _offlineStore.LoadConfig();
+                if (cfg != null && !string.IsNullOrEmpty(cfg.TimeZoneId))
+                {
+                    return cfg.TimeZoneId;
+                }
+            }
+            catch { }
+            return TimeZoneInfo.Local.Id;
+        }
+
+        private void TriggerUiInternetTimeSync()
+        {
+            if (Interlocked.CompareExchange(ref _uiTimeSyncInProgress, 1, 0) != 0)
+            {
+                return;
+            }
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    string src;
+                    string err;
+                    TrustedClock.SyncFromInternet(3500, out src, out err);
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _uiTimeSyncInProgress, 0);
+                    try
+                    {
+                        if (!IsDisposed && IsHandleCreated)
+                        {
+                            BeginInvoke((Action)delegate
+                            {
+                                UpdateClockAndCountdown();
+                                MaybePromptTimeVerification();
+                            });
+                        }
+                    }
+                    catch { }
+                }
+            });
+        }
+
+        private bool NeedsTimeVerificationPrompt()
+        {
+            AlarmConfig cfg = (_lastStatus != null && _lastStatus.Config != null)
+                ? _lastStatus.Config
+                : _offlineStore.LoadConfig();
+            if (cfg == null) return false;
+
+            // 1. User has never selected a timezone or confirmed internet time
+            if (string.IsNullOrEmpty(cfg.TimeZoneId) || !cfg.TimeVerifiedByUser)
+            {
+                return true;
+            }
+
+            // 2. Dead CMOS battery detected: PC clock is off by >= 60s and user hasn't reconfirmed in this boot session
+            if (!_timeVerifiedThisBoot && TrustedClock.IsInternetSynced)
+            {
+                double drift = TrustedClock.GetPcClockDriftSeconds(cfg.TimeZoneId);
+                if (Math.Abs(drift) >= 60.0)
+                {
+                    return true;
+                }
+            }
+
+            if (!_timeVerifiedThisBoot && TrustedClock.IsPcClockLikelyDeadCmos())
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        private void MaybePromptTimeVerification()
+        {
+            if (_startupTimePromptShown || !Visible || WindowState == FormWindowState.Minimized)
+            {
+                return;
+            }
+            if (!NeedsTimeVerificationPrompt())
+            {
+                return;
+            }
+            // Wait briefly for the initial background internet sync if it's still running on the very first tick
+            if (!TrustedClock.IsInternetSynced && _uiTimeSyncInProgress == 1 && _uiTimeSyncTickCounter < 3)
+            {
+                return;
+            }
+            _startupTimePromptShown = true;
+            OpenTimeVerificationDialog(true);
+        }
+
+        private void OpenTimeVerificationDialog(bool isAutoPrompt)
+        {
+            string currentTz = GetActiveTimeZoneId();
+            using (TimeVerificationDialog dlg = new TimeVerificationDialog(currentTz, isAutoPrompt))
+            {
+                if (dlg.ShowDialog(this) == DialogResult.OK)
+                {
+                    string tzId = dlg.SelectedTimeZoneId;
+                    bool verified = dlg.ConfirmedByUser;
+                    if (verified)
+                    {
+                        _timeVerifiedThisBoot = true;
+                    }
+
+                    ServiceStatusResponse resp = IpcProtocol.SendRequest(new IpcRequest
+                    {
+                        Command = "SET_TIME_CONFIG",
+                        StringParam = tzId,
+                        BoolFlag = verified
+                    }, 2000);
+
+                    if (resp == null || !resp.Success)
+                    {
+                        try
+                        {
+                            AlarmConfig cfg = _offlineStore.LoadConfig();
+                            cfg.TimeZoneId = tzId;
+                            cfg.TimeVerifiedByUser = verified;
+                            if (verified)
+                            {
+                                cfg.LastUserVerifiedUtcIso = TrustedClock.GetUtcNow().ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture);
+                            }
+                            _offlineStore.SaveConfig(cfg);
+                        }
+                        catch { }
+                    }
+
+                    RefreshFromService(true);
+                    UpdateClockAndCountdown();
+                }
+            }
+        }
+
         private void UpdateClockAndCountdown()
         {
-            DateTime now = DateTime.Now;
+            string tzId = GetActiveTimeZoneId();
+            TimeZoneInfo tz = TrustedClock.ResolveTimeZone(tzId);
+            DateTime now = TrustedClock.GetNow(tzId);
             _lblHeroClock.Text = now.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
             _lblHeroDate.Text = now.ToString("dddd, MMM dd", CultureInfo.InvariantCulture);
+
+            AlarmConfig cfg = (_lastStatus != null && _lastStatus.Config != null) ? _lastStatus.Config : null;
+            bool synced = TrustedClock.IsInternetSynced;
+            bool userVerified = cfg != null && cfg.TimeVerifiedByUser && !string.IsNullOrEmpty(cfg.TimeZoneId);
+            double drift = synced ? TrustedClock.GetPcClockDriftSeconds(tzId) : 0.0;
+            bool pcDriftBad = (synced && Math.Abs(drift) >= 60.0) || TrustedClock.IsPcClockLikelyDeadCmos();
+
+            if (_lblTimeSyncBadge != null)
+            {
+                string utcOffset = (tz.BaseUtcOffset >= TimeSpan.Zero ? "+" : "-") +
+                    string.Format(CultureInfo.InvariantCulture, "{0:00}:{1:00}", Math.Abs(tz.BaseUtcOffset.Hours), Math.Abs(tz.BaseUtcOffset.Minutes));
+
+                if (synced && userVerified && !pcDriftBad)
+                {
+                    _lblTimeSyncBadge.Text = "Internet Time (UTC" + utcOffset + ")  ·  " + TrustedClock.SyncSource + "  ·  Verified";
+                    _lblTimeSyncBadge.ForeColor = UiTheme.SuccessGreen;
+                }
+                else if (synced && pcDriftBad)
+                {
+                    _lblTimeSyncBadge.Text = "Internet Time (UTC" + utcOffset + ")  ·  PC CMOS clock off by " + TrustedClock.FormatDriftHuman(drift);
+                    _lblTimeSyncBadge.ForeColor = UiTheme.WarnAmber;
+                }
+                else if (synced)
+                {
+                    _lblTimeSyncBadge.Text = "Internet Time (UTC" + utcOffset + ")  ·  Click to confirm timezone & time";
+                    _lblTimeSyncBadge.ForeColor = UiTheme.WarnAmber;
+                }
+                else
+                {
+                    _lblTimeSyncBadge.Text = "OFFLINE — Internet time not verified (PC CMOS clock may be wrong!)";
+                    _lblTimeSyncBadge.ForeColor = UiTheme.DangerRed;
+                }
+            }
+
+            if (_timeWarningStrip != null && _lblTimeWarning != null)
+            {
+                if (!synced)
+                {
+                    _timeWarningStrip.Visible = true;
+                    _lblTimeWarning.Text = "No internet time sync yet — alarm cannot verify your PC's CMOS clock. Click Verify & Recheck Time.";
+                }
+                else if (!userVerified)
+                {
+                    _timeWarningStrip.Visible = true;
+                    _lblTimeWarning.Text = "Please select your timezone and confirm the internet time is correct.";
+                }
+                else if (pcDriftBad && !_timeVerifiedThisBoot)
+                {
+                    _timeWarningStrip.Visible = true;
+                    _lblTimeWarning.Text = "PC CMOS clock is wrong (" + TrustedClock.FormatDriftHuman(drift) + "). Alarm is using Internet Time — please recheck & confirm.";
+                }
+                else
+                {
+                    _timeWarningStrip.Visible = false;
+                }
+            }
 
             if (_lastStatus != null && _lastStatus.Config != null)
             {
@@ -1264,6 +1553,16 @@ namespace UltimateAlarm.UI
             }
 
             _lastStatus = resp;
+            if (resp.TimeSync != null && resp.TimeSync.IsInternetSynced && !TrustedClock.IsInternetSynced)
+            {
+                DateTime svcUtc;
+                DateTime svcLast;
+                if (DateTime.TryParseExact(resp.TimeSync.CurrentUtcIso, "yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out svcUtc))
+                {
+                    DateTime.TryParseExact(resp.TimeSync.LastSyncUtcIso, "yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out svcLast);
+                    TrustedClock.ApplyExternalAnchor(svcUtc, resp.TimeSync.SyncSource, svcLast);
+                }
+            }
             if (resp.Diagnostics != null)
             {
                 _cachedDiag = resp.Diagnostics;
@@ -1727,7 +2026,7 @@ namespace UltimateAlarm.UI
 
         private void AddNewAlarm()
         {
-            using (AlarmEditorDialog dlg = new AlarmEditorDialog(null))
+            using (AlarmEditorDialog dlg = new AlarmEditorDialog(null, GetActiveTimeZoneId()))
             {
                 if (dlg.ShowDialog(this) == DialogResult.OK)
                 {
@@ -1749,7 +2048,7 @@ namespace UltimateAlarm.UI
                 }
             }
             if (existing == null) return;
-            using (AlarmEditorDialog dlg = new AlarmEditorDialog(existing))
+            using (AlarmEditorDialog dlg = new AlarmEditorDialog(existing, GetActiveTimeZoneId()))
             {
                 if (dlg.ShowDialog(this) == DialogResult.OK)
                 {

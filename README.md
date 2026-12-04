@@ -74,6 +74,12 @@ Designed with strict Session 0 (`LocalSystem`) vs. Session 1 (`Standard User`) i
 
 See **[SECURITY.md](SECURITY.md)** for the full threat model and CWE-mapped security controls.
 
+### 5. Internet Time & Dead-CMOS Battery Protection
+- **Independent Monotonic Clock (`TrustedClock`):** Fetches verified UTC time directly from NTP (`time.google.com`, `time.cloudflare.com`, `pool.ntp.org`, `time.windows.com`, `time.nist.gov`) with automatic HTTPS `Date` header fallback (`google.com`, `cloudflare.com`, `microsoft.com`) if UDP/123 is blocked, and anchors it to Windows' monotonic `GetTickCount64()` counter so PC clock jumps or dead CMOS resets never corrupt alarm timing.
+- **Timezone Selection, Drift Detection & User Confirmation:** Prompts you to choose your timezone, rechecks live internet time vs. your PC's CMOS clock, warns when drift ≥ 60s is detected after a restart, and lets you confirm the showing time (or optionally sync the Windows PC clock via `SetSystemTime`).
+- **Drift-Proof RTC Wake Timers:** Arms kernel `SetWaitableTimer` and Task Scheduler backup using relative delay (`nextAlarm - trustedNow`), ensuring wake-from-sleep stays accurate even when the OS clock is wrong.
+- **CLI Support:** Run `ua time [--tz "<TimeZoneId>"] [--confirm] [--sync-pc]` anytime to inspect or recheck internet time and CMOS drift.
+
 ---
 
 ## Project Structure
@@ -85,7 +91,7 @@ Ultimate-Alarm/
 ├── docs/                       # Logo & UI showcase screenshots
 ├── src/
 │   ├── Common/                 # AssemblyInfo.cs & DPI-aware app.manifest
-│   ├── Core/                   # Models, AlarmStore, AudioRouter, PowerWakeManager, SecurityHelper, IpcProtocol, NativeMethods
+│   ├── Core/                   # Models, AlarmStore, TimeSyncManager, AudioRouter, PowerWakeManager, SecurityHelper, IpcProtocol, NativeMethods
 │   ├── Service/                # AlarmService engine & --service / --audio-worker / --lock-session entry
 │   ├── Cli/                    # Standalone ua.exe terminal CLI
 │   └── UI/                     # Theme engine, DarkChromeForm, ModernControls, MainForm, Dialogs, SetupWizardForm

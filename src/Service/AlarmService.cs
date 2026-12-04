@@ -37,6 +37,8 @@ namespace UltimateAlarm.CoreService
         private bool _bootAutoLockHandled;
         private volatile bool _forceWakeReArm = true;
         private int _activeIpcHandlers;
+        private int _timeSyncInProgress;
+        private bool _loggedCmosHoldWarning;
 
         // PIN verification brute-force rate limiting
         private readonly object _pinLock = new object();
@@ -71,6 +73,16 @@ namespace UltimateAlarm.CoreService
             _shutdownEvent.Reset();
             _globalStopEvent = OpenOrCreateStopEvent(false);
 
+            // Kick off immediate internet time sync in background so dead-CMOS PC clocks never corrupt scheduling.
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                if (TrustedClock.SyncFromInternet())
+                {
+                    _forceWakeReArm = true;
+                    _wakeTickEvent.Set();
+                }
+            });
+
             // Resume active ring if service/PC restarted mid-alarm before user dismissed.
             ActiveRingState persistedRing = _store.LoadActiveRing();
             if (persistedRing != null)
@@ -78,8 +90,10 @@ namespace UltimateAlarm.CoreService
                 DateTime started;
                 if (DateTime.TryParseExact(persistedRing.StartedAtIso, "yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture, DateTimeStyles.None, out started))
                 {
+                    AlarmConfig bootRingCfg = _store.LoadConfig();
+                    DateTime bootNow = TrustedClock.GetNow(bootRingCfg.TimeZoneId);
                     int maxMins = persistedRing.MaxRingMinutes > 0 ? persistedRing.MaxRingMinutes : 45;
-                    if (!persistedRing.IsTest && DateTime.Now <= started.AddMinutes(maxMins))
+                    if (!persistedRing.IsTest && bootNow <= started.AddMinutes(maxMins) && bootNow >= started.AddMinutes(-5))
                     {
                         AppLogger.Warn("Service", "Resuming un-dismissed alarm '" + persistedRing.Label + "' after restart.");
                         StartRinging(persistedRing);
@@ -155,6 +169,15 @@ namespace UltimateAlarm.CoreService
                 powerStatus == PowerBroadcastStatus.ResumeCritical)
             {
                 PowerWakeManager.SetExecutionHold(true, true);
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    Thread.Sleep(1500);
+                    if (TrustedClock.SyncFromInternet())
+                    {
+                        _forceWakeReArm = true;
+                        _wakeTickEvent.Set();
+                    }
+                });
                 _wakeTickEvent.Set();
             }
             return true;
@@ -254,17 +277,61 @@ namespace UltimateAlarm.CoreService
             catch { }
         }
 
+        private void TriggerAsyncTimeSync()
+        {
+            if (Interlocked.CompareExchange(ref _timeSyncInProgress, 1, 0) != 0)
+            {
+                return;
+            }
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    if (TrustedClock.SyncFromInternet())
+                    {
+                        _loggedCmosHoldWarning = false;
+                        _forceWakeReArm = true;
+                        _wakeTickEvent.Set();
+                    }
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _timeSyncInProgress, 0);
+                }
+            });
+        }
+
         private void SchedulerLoop()
         {
-            DateTime lastWakeArmCheck = DateTime.MinValue;
-            DateTime lastPowerAudit = DateTime.MinValue;
+            ulong lastWakeArmTick = 0;
+            ulong lastPowerAuditTick = 0;
+            ulong lastTimeSyncTick = 0;
             while (!_shutdownEvent.WaitOne(0))
             {
                 try
                 {
-                    DateTime now = DateTime.Now;
+                    ulong tickNow = NativeMethods.GetTickCount64();
                     AlarmConfig cfg = _store.LoadConfig();
+
+                    // 0. Keep internet time synchronized (retry every 15s until synced, then refresh every 30 minutes)
+                    ulong syncIntervalMs = TrustedClock.IsInternetSynced ? (30UL * 60UL * 1000UL) : (15UL * 1000UL);
+                    if (lastTimeSyncTick == 0 || (tickNow >= lastTimeSyncTick && (tickNow - lastTimeSyncTick) >= syncIntervalMs))
+                    {
+                        lastTimeSyncTick = tickNow;
+                        TriggerAsyncTimeSync();
+                    }
+
+                    DateTime now = TrustedClock.GetNow(cfg.TimeZoneId);
                     bool configDirty = false;
+
+                    // Dead-CMOS guard: if PC clock is clearly bogus (e.g. year < 2025) and internet hasn't synced yet,
+                    // do not falsely trigger alarms on bogus CMOS time.
+                    bool holdForBogusCmosClock = cfg.RequireInternetTime && !TrustedClock.IsInternetSynced && TrustedClock.IsPcClockLikelyDeadCmos();
+                    if (holdForBogusCmosClock && !_loggedCmosHoldWarning)
+                    {
+                        _loggedCmosHoldWarning = true;
+                        AppLogger.Warn("Scheduler", "PC CMOS clock appears invalid (" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + ") and internet time is not yet synced. Waiting for internet sync before firing alarms.");
+                    }
 
                     // 1. Check for due alarms if not already ringing (real alarms supersede test rings, never overwrite another active real alarm)
                     bool realAlarmActive;
@@ -273,7 +340,7 @@ namespace UltimateAlarm.CoreService
                         realAlarmActive = _activeRing != null && !_activeRing.IsTest;
                     }
 
-                    if (!realAlarmActive)
+                    if (!realAlarmActive && !holdForBogusCmosClock)
                     {
                         for (int i = 0; i < cfg.Alarms.Count; i++)
                         {
@@ -368,24 +435,24 @@ namespace UltimateAlarm.CoreService
                     }
 
                     // 3. Arm RTC WaitableTimer + Task Scheduler backup (immediately when config changed or every 10s)
-                    if (_forceWakeReArm || (now - lastWakeArmCheck).TotalSeconds >= 10 || nextWake == null)
+                    if (_forceWakeReArm || lastWakeArmTick == 0 || (tickNow >= lastWakeArmTick && (tickNow - lastWakeArmTick) >= 10000UL) || nextWake == null)
                     {
                         _forceWakeReArm = false;
-                        lastWakeArmCheck = now;
+                        lastWakeArmTick = tickNow;
                         if (IsRunningAsSystem())
                         {
-                            _powerWake.ArmWakeTimer(nextWake, cfg.PreWakeOffsetSeconds, cfg.EnableTaskSchedulerWakeBackup);
+                            _powerWake.ArmWakeTimer(nextWake, now, cfg.PreWakeOffsetSeconds, cfg.EnableTaskSchedulerWakeBackup);
                         }
                         else
                         {
-                            _powerWake.ArmWakeTimer(nextWake, cfg.PreWakeOffsetSeconds, false);
+                            _powerWake.ArmWakeTimer(nextWake, now, cfg.PreWakeOffsetSeconds, false);
                         }
                     }
 
                     // 4. Periodically guard active power scheme against optimizers/Power Saver turning off wake timers
-                    if (nextWake.HasValue && IsRunningAsSystem() && (now - lastPowerAudit).TotalSeconds >= 60)
+                    if (nextWake.HasValue && IsRunningAsSystem() && (lastPowerAuditTick == 0 || (tickNow >= lastPowerAuditTick && (tickNow - lastPowerAuditTick) >= 60000UL)))
                     {
-                        lastPowerAudit = now;
+                        lastPowerAuditTick = tickNow;
                         PowerWakeManager.EnsureActiveSchemeWakeTimersEnabled();
                     }
                 }
@@ -944,7 +1011,8 @@ namespace UltimateAlarm.CoreService
         private ServiceStatusResponse ProcessCommand(IpcRequest req, bool callerPrivileged)
         {
             string cmd = (req != null && req.Command != null) ? req.Command.ToUpperInvariant() : "GET_STATUS";
-            DateTime now = DateTime.Now;
+            AlarmConfig currentCfg = _store.LoadConfig();
+            DateTime now = TrustedClock.GetNow(currentCfg.TimeZoneId);
 
             if (cmd == "ADD_OR_UPDATE_ALARM" && req.Alarm != null)
             {
@@ -1076,7 +1144,8 @@ namespace UltimateAlarm.CoreService
                             {
                                 if (string.Equals(cfg.Alarms[i].Id, aid, StringComparison.OrdinalIgnoreCase))
                                 {
-                                    cfg.Alarms[i].SnoozeUntilIso = DateTime.Now.AddMinutes(mins).ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture);
+                                    DateTime snoozeNow = TrustedClock.GetNow(cfg.TimeZoneId);
+                                    cfg.Alarms[i].SnoozeUntilIso = snoozeNow.AddMinutes(mins).ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture);
                                     cfg.Alarms[i].SnoozeOccurrence = occ;
                                     _store.SaveConfig(cfg);
                                     break;
@@ -1227,6 +1296,74 @@ namespace UltimateAlarm.CoreService
                 resp.Error = err;
                 return resp;
             }
+            else if (cmd == "SYNC_TIME")
+            {
+                string src;
+                string err;
+                bool ok = TrustedClock.SyncFromInternet(3500, out src, out err);
+                if (ok)
+                {
+                    _loggedCmosHoldWarning = false;
+                    _forceWakeReArm = true;
+                    _wakeTickEvent.Set();
+                }
+                ServiceStatusResponse resp = BuildStatusResponse(false);
+                resp.Success = ok;
+                if (!ok) resp.Error = err;
+                return resp;
+            }
+            else if (cmd == "SET_TIME_CONFIG")
+            {
+                AlarmConfig cfg = _store.LoadConfig();
+                string tzId = (req.StringParam ?? "").Trim();
+                if (!string.IsNullOrEmpty(tzId))
+                {
+                    try
+                    {
+                        TimeZoneInfo validTz = TimeZoneInfo.FindSystemTimeZoneById(tzId);
+                        cfg.TimeZoneId = validTz.Id;
+                    }
+                    catch
+                    {
+                        ServiceStatusResponse badTz = BuildStatusResponse(false);
+                        badTz.Success = false;
+                        badTz.Error = "Unknown timezone ID: " + tzId;
+                        return badTz;
+                    }
+                }
+                cfg.TimeVerifiedByUser = req.BoolFlag;
+                if (req.BoolFlag)
+                {
+                    cfg.LastUserVerifiedUtcIso = TrustedClock.GetUtcNow().ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture);
+                }
+                _store.SaveConfig(cfg);
+                AppLogger.Info("TimeSync", "User updated time config: TimeZoneId='" + cfg.TimeZoneId + "', Verified=" + cfg.TimeVerifiedByUser);
+                _forceWakeReArm = true;
+                _wakeTickEvent.Set();
+                return BuildStatusResponse(false);
+            }
+            else if (cmd == "SYNC_PC_CLOCK")
+            {
+                ServiceStatusResponse resp;
+                if (!IsRunningAsSystem() && !callerPrivileged)
+                {
+                    resp = BuildStatusResponse(false);
+                    resp.Success = false;
+                    resp.Error = "Administrator or Service privilege is required to update the Windows PC clock.";
+                    return resp;
+                }
+                string err;
+                bool ok = TrustedClock.TrySyncWindowsClock(out err);
+                if (ok)
+                {
+                    _forceWakeReArm = true;
+                    _wakeTickEvent.Set();
+                }
+                resp = BuildStatusResponse(false);
+                resp.Success = ok;
+                if (!ok) resp.Error = err;
+                return resp;
+            }
             else if (cmd == "VERIFY_PIN")
             {
                 ServiceStatusResponse resp = new ServiceStatusResponse();
@@ -1273,7 +1410,7 @@ namespace UltimateAlarm.CoreService
         private ServiceStatusResponse BuildStatusResponse(bool includeDiagnostics)
         {
             AlarmConfig cfg = _store.LoadConfig();
-            DateTime now = DateTime.Now;
+            DateTime now = TrustedClock.GetNow(cfg.TimeZoneId);
             DateTime? nextWake = ComputeNextWakeTime(cfg, now);
 
             // Redact PBKDF2 PIN hash & salt before sending config over IPC to unprivileged clients.
@@ -1291,6 +1428,7 @@ namespace UltimateAlarm.CoreService
             }
             resp.Config = safeCfg;
             resp.Devices = AudioRouter.EnumerateActiveOutputDevices();
+            resp.TimeSync = TrustedClock.BuildSnapshot(safeCfg);
             if (includeDiagnostics)
             {
                 resp.Diagnostics = PowerWakeManager.CollectDiagnostics(safeCfg, nextWake);
