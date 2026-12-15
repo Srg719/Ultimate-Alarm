@@ -6,6 +6,7 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -16,6 +17,11 @@ namespace UltimateAlarm.UI
     internal sealed class MainForm : DarkChromeForm
     {
         private const int SidebarWidth = 218;
+        private const int PageAlarms = 0;
+        private const int PageAudio = 1;
+        private const int PagePower = 2;
+        private const int PageWidget = 3;
+        private const int PageLogs = 4;
 
         private readonly AlarmStore _offlineStore = new AlarmStore();
         private readonly Action _releaseMutex;
@@ -74,9 +80,16 @@ namespace UltimateAlarm.UI
         private Label _lblTimeSyncBadge;
         private Label _lblNextAlarm;
         private ModernButton _btnHeroStop;
+        private ModernButton _btnQuickTimer;
         private ModernButton _btnVerifyTime;
         private Label _lblAlarmsSectionTitle;
         private Panel _alarmsListHost;
+        private readonly List<AlarmCountdownBinding> _alarmCountdowns = new List<AlarmCountdownBinding>();
+
+        // Display Wake Notification state
+        private IntPtr _displayNotifyHandle = IntPtr.Zero;
+        private int _consoleDisplayState = 1;
+        private string _lastDisplayWakeOcc = "";
 
         // Audio page
         private CardPanel _audioConfigCard;
@@ -103,16 +116,24 @@ namespace UltimateAlarm.UI
         private CardPanel _cardPower;
         private CardPanel _cardBackup;
         private CardPanel _cardSecurity;
+        private CardPanel _cardHdmiWake;
         private CardPanel _cardBios;
         private Label _lblSvcCard;
         private Label _lblWakeCard;
         private Label _lblPowerCard;
         private Label _lblBackupCard;
         private Label _lblSecuritySummary;
+        private Label _lblHdmiMonitorInfo;
         private ModernCheckBox _chkTaskBackup;
         private ModernCheckBox _chkAutoLockOnBoot;
+        private ModernCheckBox _chkAutoWakeHdmi;
+        private ModernCheckBox _chkPreWakeHdmi;
         private ModernButton _btnOpenWizardPow;
         private ModernButton _btnOpenNetplwiz;
+        private ModernButton _btnHardenSecurity;
+        private ModernButton _btnSetPin;
+        private ModernButton _btnWakeMonitorNow;
+        private ModernButton _btnTestHdmiWake;
         private ModernTextBox _txtBiosGuide;
 
         // Logs page
@@ -120,6 +141,46 @@ namespace UltimateAlarm.UI
         private ModernButton _btnLogRefresh;
         private ModernButton _btnLogFolder;
         private ModernButton _btnLogUninstall;
+
+        // Desktop Widget state & page
+        private DesktopClockWidgetForm _desktopWidget;
+        private DesktopWidgetConfig _widgetConfig;
+        private WeatherSnapshot _latestWeather;
+        private int _weatherFetchInProgress;
+        private int _weatherTickCounter;
+        private string _lastWidgetConfigSig = "";
+        private ToolStripMenuItem _trayWidgetToggle;
+        private ToolStripMenuItem _trayWidgetLock;
+
+        private Panel _widgetScrollHost;
+        private CardPanel _cardWidgetPreview;
+        private BufferedPanel _widgetPreviewPanel;
+        private ModernToggleSwitch _swWidgetEnabled;
+        private Label _lblWidgetStatus;
+        private Label _lblWidgetWeatherStatus;
+        private ModernButton _btnWidgetCenter;
+        private ModernButton _btnWidgetRefreshWeather;
+        private CardPanel _cardWidgetAppearance;
+        private ModernComboBox _cmbWidgetStyle;
+        private ModernComboBox _cmbWidgetFont;
+        private ModernComboBox _cmbWidgetColor;
+        private ModernSlider _trkWidgetScale;
+        private Label _lblWidgetScaleVal;
+        private ModernSlider _trkWidgetOpacity;
+        private Label _lblWidgetOpacityVal;
+        private CardPanel _cardWidgetBehavior;
+        private ModernCheckBox _chkWidget24h;
+        private ModernCheckBox _chkWidgetSeconds;
+        private ModernCheckBox _chkWidgetDate;
+        private ModernCheckBox _chkWidgetWeather;
+        private ModernComboBox _cmbWidgetTempUnit;
+        private Label _lblWidgetCity;
+        private ModernTextBox _txtWidgetCity;
+        private ModernButton _btnWidgetApplyCity;
+        private ModernCheckBox _chkWidgetNextAlarm;
+        private ModernCheckBox _chkWidgetTopMost;
+        private ModernCheckBox _chkWidgetLock;
+        private ModernCheckBox _chkWidgetClickThrough;
 
         public MainForm(bool startMinimized, Action releaseMutex)
             : base(true, true, true, true)
@@ -141,9 +202,14 @@ namespace UltimateAlarm.UI
             Icon = _normalIcon;
             RefreshChromeIcon(_normalIcon);
 
+            _widgetConfig = bootCfg != null ? bootCfg.GetWidgetConfig().Clone() : new DesktopWidgetConfig();
+            _lastWidgetConfigSig = JsonHelper.Serialize(_widgetConfig);
+
             BuildUi();
             BuildTray();
-            SwitchPage(0);
+            SyncWidgetControlsFromConfig();
+            SwitchPage(PageAlarms);
+            ApplyWidgetState(false);
 
             try
             {
@@ -162,6 +228,7 @@ namespace UltimateAlarm.UI
                 UpdateClockAndCountdown();
                 _diagCounter++;
                 _uiTimeSyncTickCounter++;
+                _weatherTickCounter++;
                 if (!TrustedClock.IsInternetSynced && _uiTimeSyncTickCounter % 15 == 0)
                 {
                     TriggerUiInternetTimeSync();
@@ -170,13 +237,23 @@ namespace UltimateAlarm.UI
                 {
                     TriggerUiInternetTimeSync();
                 }
+                if (_widgetConfig != null && _widgetConfig.Enabled && _widgetConfig.ShowWeather && _weatherTickCounter % 1800 == 0)
+                {
+                    TriggerWeatherRefresh(false);
+                }
                 RefreshFromService(_diagCounter % 60 == 0);
+                PushLiveStateToWidget();
                 MaybePromptTimeVerification();
             };
             _pollTimer.Start();
 
             TriggerUiInternetTimeSync();
+            if (_widgetConfig != null && _widgetConfig.ShowWeather)
+            {
+                TriggerWeatherRefresh(false);
+            }
             RefreshFromService(true);
+            PushLiveStateToWidget();
             Shown += delegate { MaybePromptTimeVerification(); };
         }
 
@@ -190,6 +267,66 @@ namespace UltimateAlarm.UI
             base.SetVisibleCore(value);
         }
 
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            try
+            {
+                if (_displayNotifyHandle == IntPtr.Zero)
+                {
+                    Guid g = NativeMethods.GUID_CONSOLE_DISPLAY_STATE;
+                    _displayNotifyHandle = NativeMethods.RegisterPowerSettingNotification(
+                        Handle,
+                        ref g,
+                        NativeMethods.DEVICE_NOTIFY_WINDOW_HANDLE);
+                }
+            }
+            catch { }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == NativeMethods.WM_POWERBROADCAST && m.WParam.ToInt32() == NativeMethods.PBT_POWERSETTINGCHANGE && m.LParam != IntPtr.Zero)
+            {
+                try
+                {
+                    NativeMethods.POWERBROADCAST_SETTING ps = (NativeMethods.POWERBROADCAST_SETTING)Marshal.PtrToStructure(
+                        m.LParam, typeof(NativeMethods.POWERBROADCAST_SETTING));
+                    if (ps.PowerSetting == NativeMethods.GUID_CONSOLE_DISPLAY_STATE)
+                    {
+                        _consoleDisplayState = ps.Data;
+                    }
+                }
+                catch { }
+            }
+            base.WndProc(ref m);
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (keyData == (Keys.Control | Keys.N))
+            {
+                AddNewAlarm();
+                return true;
+            }
+            if (keyData == Keys.F5)
+            {
+                RefreshFromService(true);
+                return true;
+            }
+            if (keyData == (Keys.Control | Keys.W))
+            {
+                Hide();
+                return true;
+            }
+            if (keyData == (Keys.Control | Keys.D1)) { SwitchPage(PageAlarms); return true; }
+            if (keyData == (Keys.Control | Keys.D2)) { SwitchPage(PageAudio); return true; }
+            if (keyData == (Keys.Control | Keys.D3)) { SwitchPage(PagePower); return true; }
+            if (keyData == (Keys.Control | Keys.D4)) { SwitchPage(PageWidget); return true; }
+            if (keyData == (Keys.Control | Keys.D5)) { SwitchPage(PageLogs); return true; }
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
             if (!_allowCloseExit && e.CloseReason == CloseReason.UserClosing)
@@ -198,11 +335,29 @@ namespace UltimateAlarm.UI
                 Hide();
                 return;
             }
+            if (_displayNotifyHandle != IntPtr.Zero)
+            {
+                try { NativeMethods.UnregisterPowerSettingNotification(_displayNotifyHandle); } catch { }
+                _displayNotifyHandle = IntPtr.Zero;
+            }
             if (_pollTimer != null)
             {
                 _pollTimer.Stop();
                 _pollTimer.Dispose();
                 _pollTimer = null;
+            }
+            if (_desktopWidget != null)
+            {
+                try
+                {
+                    if (!_desktopWidget.IsDisposed)
+                    {
+                        _desktopWidget.Close();
+                        _desktopWidget.Dispose();
+                    }
+                }
+                catch { }
+                _desktopWidget = null;
             }
             if (_showUiEvent != null)
             {
@@ -229,7 +384,29 @@ namespace UltimateAlarm.UI
         {
             _trayMenu = new ContextMenuStrip();
             _trayMenu.Items.Add("Open UltimateAlarm", null, delegate { ShowAndFocus(); });
+
+            _trayWidgetToggle = new ToolStripMenuItem("Show Desktop Clock Widget", null, delegate { ToggleWidgetEnabledFromExternal(); });
+            _trayWidgetLock = new ToolStripMenuItem("Lock Widget Position", null, delegate { ToggleWidgetLockedFromExternal(); });
+            _trayMenu.Items.Add(_trayWidgetToggle);
+            _trayMenu.Items.Add(_trayWidgetLock);
+            _trayMenu.Items.Add("Center Widget on Desktop", null, delegate { CenterWidgetOnDesktop(); });
+            _trayMenu.Items.Add("Widget Settings...", null, delegate
+            {
+                ShowAndFocus();
+                SwitchPage(PageWidget);
+            });
+            _trayMenu.Items.Add("-");
+
             _trayMenu.Items.Add("Run Setup Wizard", null, delegate { OpenSetupWizard(); });
+
+            ToolStripMenuItem quickTimerMenu = new ToolStripMenuItem("Quick Timer");
+            quickTimerMenu.DropDownItems.Add("+10 minutes", null, delegate { CreateQuickTimerAlarm(10, "Quick Timer (10m)"); });
+            quickTimerMenu.DropDownItems.Add("+15 minutes", null, delegate { CreateQuickTimerAlarm(15, "Quick Timer (15m)"); });
+            quickTimerMenu.DropDownItems.Add("+25 minutes (Pomodoro)", null, delegate { CreateQuickTimerAlarm(25, "Focus Timer (25m)"); });
+            quickTimerMenu.DropDownItems.Add("+30 minutes", null, delegate { CreateQuickTimerAlarm(30, "Quick Timer (30m)"); });
+            quickTimerMenu.DropDownItems.Add("+60 minutes", null, delegate { CreateQuickTimerAlarm(60, "Quick Timer (60m)"); });
+            _trayMenu.Items.Add(quickTimerMenu);
+
             _trayMenu.Items.Add("Test Speaker (10s @ Target Volume)", null, delegate { TriggerTestRing(); });
             _trayMenu.Items.Add("Dismiss Active Alarm", null, delegate { SendSimpleCommand("DISMISS"); });
             _trayMenu.Items.Add("-");
@@ -238,6 +415,15 @@ namespace UltimateAlarm.UI
                 _allowCloseExit = true;
                 Close();
             });
+
+            _trayMenu.Opening += delegate
+            {
+                if (_widgetConfig != null)
+                {
+                    if (_trayWidgetToggle != null) _trayWidgetToggle.Checked = _widgetConfig.Enabled;
+                    if (_trayWidgetLock != null) _trayWidgetLock.Checked = _widgetConfig.Locked;
+                }
+            };
 
             _trayIcon = new NotifyIcon
             {
@@ -274,7 +460,7 @@ namespace UltimateAlarm.UI
                 AccentColor = UiTheme.TextMuted,
                 Cursor = Cursors.Hand
             };
-            _pillService.Click += delegate { SwitchPage(2); };
+            _pillService.Click += delegate { SwitchPage(PagePower); };
 
             _pillWake = new StatusPill
             {
@@ -285,7 +471,7 @@ namespace UltimateAlarm.UI
                 AccentColor = UiTheme.TextMuted,
                 Cursor = Cursors.Hand
             };
-            _pillWake.Click += delegate { SwitchPage(2); };
+            _pillWake.Click += delegate { SwitchPage(PagePower); };
 
             _pillSpeaker = new StatusPill
             {
@@ -296,7 +482,7 @@ namespace UltimateAlarm.UI
                 AccentColor = UiTheme.TextMuted,
                 Cursor = Cursors.Hand
             };
-            _pillSpeaker.Click += delegate { SwitchPage(1); };
+            _pillSpeaker.Click += delegate { SwitchPage(PageAudio); };
 
             ChromeTitleBar.Controls.Add(_pillService);
             ChromeTitleBar.Controls.Add(_pillWake);
@@ -406,8 +592,8 @@ namespace UltimateAlarm.UI
                 }
             };
 
-            string[] navTitles = new string[] { "Alarms", "Audio & Routing", "Power & Security", "System Logs" };
-            UiGlyph[] navGlyphs = new UiGlyph[] { UiGlyph.Alarm, UiGlyph.Speaker, UiGlyph.Shield, UiGlyph.Logs };
+            string[] navTitles = new string[] { "Alarms", "Audio & Routing", "Power & Security", "Desktop Widget", "System Logs" };
+            UiGlyph[] navGlyphs = new UiGlyph[] { UiGlyph.Alarm, UiGlyph.Speaker, UiGlyph.Shield, UiGlyph.Widget, UiGlyph.Logs };
             _navButtons = new NavButton[navTitles.Length];
             for (int i = 0; i < navTitles.Length; i++)
             {
@@ -555,6 +741,7 @@ namespace UltimateAlarm.UI
                 BuildAlarmsPage(),
                 BuildAudioPage(),
                 BuildPowerPage(),
+                BuildWidgetPage(),
                 BuildLogsPage()
             };
             for (int i = 0; i < _pages.Length; i++)
@@ -684,6 +871,16 @@ namespace UltimateAlarm.UI
                 Location = new Point(244, 14)
             };
 
+            _btnQuickTimer = new ModernButton
+            {
+                Text = "Quick Timer",
+                Glyph = UiGlyph.Widget,
+                Tone = ButtonTone.Secondary,
+                Size = new Size(190, 30),
+                Location = new Point(0, 58)
+            };
+            _btnQuickTimer.Click += delegate { ShowQuickTimerMenu(); };
+
             _btnVerifyTime = new ModernButton
             {
                 Text = "Verify / Recheck Time",
@@ -710,7 +907,7 @@ namespace UltimateAlarm.UI
                     SendSimpleCommand("DISMISS");
                 }
             };
-            _heroActions.Controls.AddRange(new Control[] { btnAdd, btnTest, _btnHeroStop, _btnVerifyTime });
+            _heroActions.Controls.AddRange(new Control[] { btnAdd, btnTest, _btnHeroStop, _btnQuickTimer, _btnVerifyTime });
 
             heroCard.Controls.AddRange(new Control[] { _lblHeroClock, _lblHeroDate, _lblTimeSyncBadge, _lblNextAlarm, _heroActions });
 
@@ -1004,21 +1201,40 @@ namespace UltimateAlarm.UI
             _cardBackup.Controls.AddRange(new Control[] { h4, _lblBackupCard, _chkTaskBackup });
 
             _cardSecurity = new CardPanel();
-            Label h5 = new Label { Text = "Boot Sign-In & Auto-Lock Security", Font = UiTheme.FontSubTitle, ForeColor = UiTheme.TextPrimary, Location = new Point(16, 12), UseMnemonic = false, AutoSize = true };
-            _lblSecuritySummary = new Label { Location = new Point(16, 38), Size = new Size(700, 24), ForeColor = UiTheme.TextSecondary, UseMnemonic = false, Text = "Checking..." };
-            _chkAutoLockOnBoot = new ModernCheckBox { Text = "Auto-lock screen immediately after boot (when Auto-Logon is active)", Location = new Point(16, 74), Size = new Size(440, 26), ForeColor = UiTheme.TextPrimary };
+            Label h5 = new Label { Text = "Boot Sign-In, PIN & Integrity Security", Font = UiTheme.FontSubTitle, ForeColor = UiTheme.TextPrimary, Location = new Point(16, 12), UseMnemonic = false, AutoSize = true };
+            _lblSecuritySummary = new Label { Location = new Point(16, 36), Size = new Size(700, 38), ForeColor = UiTheme.TextSecondary, UseMnemonic = false, Text = "Checking..." };
+            _chkAutoLockOnBoot = new ModernCheckBox { Text = "Auto-lock screen immediately after boot (when Auto-Logon is active)", Location = new Point(16, 86), Size = new Size(440, 26), ForeColor = UiTheme.TextPrimary };
             _chkAutoLockOnBoot.CheckedChanged += delegate { SavePolicyFlag("AUTOLOCK", _chkAutoLockOnBoot.Checked); };
 
-            _btnOpenWizardPow = new ModernButton { Text = "Setup Wizard", Glyph = UiGlyph.Sliders, Tone = ButtonTone.Secondary, Size = new Size(128, 30) };
+            _btnHardenSecurity = new ModernButton { Text = "Harden Security", Glyph = UiGlyph.Shield, Tone = ButtonTone.Success, Size = new Size(146, 30) };
+            _btnHardenSecurity.Click += delegate { RunHardenSecurityAction(); };
+
+            _btnSetPin = new ModernButton { Text = "Set / Change PIN", Glyph = UiGlyph.Lock, Tone = ButtonTone.Secondary, Size = new Size(138, 30) };
+            _btnSetPin.Click += delegate { OpenPinConfigDialog(); };
+
+            _btnOpenWizardPow = new ModernButton { Text = "Setup Wizard", Glyph = UiGlyph.Sliders, Tone = ButtonTone.Secondary, Size = new Size(122, 30) };
             _btnOpenWizardPow.Click += delegate { OpenSetupWizard(); };
 
-            _btnOpenNetplwiz = new ModernButton { Text = "Windows Accounts", Tone = ButtonTone.Secondary, Size = new Size(142, 30) };
+            _btnOpenNetplwiz = new ModernButton { Text = "Windows Accounts", Tone = ButtonTone.Secondary, Size = new Size(136, 30) };
             _btnOpenNetplwiz.Click += delegate
             {
                 try { Process.Start(new ProcessStartInfo { FileName = SecurityHelper.ResolveSystemTool("netplwiz.exe"), UseShellExecute = true }); }
                 catch (Exception ex) { MessageBox.Show(ex.Message, "UltimateAlarm", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
             };
-            _cardSecurity.Controls.AddRange(new Control[] { h5, _lblSecuritySummary, _chkAutoLockOnBoot, _btnOpenWizardPow, _btnOpenNetplwiz });
+            _cardSecurity.Controls.AddRange(new Control[] { h5, _lblSecuritySummary, _chkAutoLockOnBoot, _btnHardenSecurity, _btnSetPin, _btnOpenWizardPow, _btnOpenNetplwiz });
+
+            _cardHdmiWake = new CardPanel();
+            Label hHdmi = new Label { Text = "HDMI Monitor Auto-Wake (DPMS + DDC/CI + Topology)", Font = UiTheme.FontSubTitle, ForeColor = UiTheme.TextPrimary, Location = new Point(16, 12), UseMnemonic = false, AutoSize = true };
+            _lblHdmiMonitorInfo = new Label { Location = new Point(16, 38), Size = new Size(700, 22), ForeColor = UiTheme.TextSecondary, UseMnemonic = false, AutoEllipsis = true, Text = "Detecting connected HDMI / DisplayPort / VGA displays..." };
+            _chkAutoWakeHdmi = new ModernCheckBox { Text = "Auto turn on HDMI monitor if turned off when alarm rings", Location = new Point(16, 66), Size = new Size(460, 24), ForeColor = UiTheme.TextPrimary };
+            _chkAutoWakeHdmi.CheckedChanged += delegate { SavePolicyFlag("AUTOWAKEHDMI", _chkAutoWakeHdmi.Checked); };
+            _chkPreWakeHdmi = new ModernCheckBox { Text = "Pre-wake HDMI monitor 12s before alarm (activates HDMI speakers early)", Location = new Point(16, 94), Size = new Size(490, 24), ForeColor = UiTheme.TextSecondary };
+            _chkPreWakeHdmi.CheckedChanged += delegate { SavePolicyFlag("PREWAKEHDMI", _chkPreWakeHdmi.Checked); };
+            _btnWakeMonitorNow = new ModernButton { Text = "Wake Monitor Now", Tone = ButtonTone.Primary, Size = new Size(146, 30) };
+            _btnWakeMonitorNow.Click += delegate { RunWakeMonitorNowAction(); };
+            _btnTestHdmiWake = new ModernButton { Text = "Test Off \u2192 Wake (4s)", Tone = ButtonTone.Secondary, Size = new Size(158, 30) };
+            _btnTestHdmiWake.Click += delegate { RunTestHdmiWakeAction(); };
+            _cardHdmiWake.Controls.AddRange(new Control[] { hHdmi, _lblHdmiMonitorInfo, _chkAutoWakeHdmi, _chkPreWakeHdmi, _btnWakeMonitorNow, _btnTestHdmiWake });
 
             _cardBios = new CardPanel();
             Label h6 = new Label { Text = "Cold Shutdown (S5) BIOS / UEFI Power-On Guide", Font = UiTheme.FontSubTitle, ForeColor = UiTheme.TextPrimary, Location = new Point(16, 12), AutoSize = true };
@@ -1032,11 +1248,12 @@ namespace UltimateAlarm.UI
             };
             _cardBios.Controls.AddRange(new Control[] { h6, _txtBiosGuide });
 
-            _powerGridHost.Controls.AddRange(new Control[] { _cardSvc, _cardWake, _cardPower, _cardBackup, _cardSecurity, _cardBios });
+            _powerGridHost.Controls.AddRange(new Control[] { _cardSvc, _cardWake, _cardPower, _cardBackup, _cardSecurity, _cardHdmiWake, _cardBios });
 
             page.Controls.Add(_powerGridHost);
             page.Controls.Add(header);
             LayoutPowerPage();
+            RefreshHdmiMonitorProbe();
             return page;
         }
 
@@ -1061,14 +1278,24 @@ namespace UltimateAlarm.UI
             _lblBackupCard.Width = _cardBackup.Width - 32;
             _chkTaskBackup.Width = _cardBackup.Width - 32;
 
-            _cardSecurity.Bounds = new Rectangle(0, 252, w, 108);
+            _cardSecurity.Bounds = new Rectangle(0, 252, w, 152);
             _lblSecuritySummary.Width = w - 32;
-            _btnOpenNetplwiz.Location = new Point(w - _btnOpenNetplwiz.Width - 16, 68);
-            _btnOpenWizardPow.Location = new Point(_btnOpenNetplwiz.Left - _btnOpenWizardPow.Width - 8, 68);
-            _chkAutoLockOnBoot.Width = Math.Max(200, _btnOpenWizardPow.Left - 24);
+            _chkAutoLockOnBoot.Location = new Point(16, 80);
+            _chkAutoLockOnBoot.Width = w - 32;
+            _btnOpenNetplwiz.Location = new Point(w - _btnOpenNetplwiz.Width - 16, 112);
+            _btnOpenWizardPow.Location = new Point(_btnOpenNetplwiz.Left - _btnOpenWizardPow.Width - 8, 112);
+            _btnSetPin.Location = new Point(_btnOpenWizardPow.Left - _btnSetPin.Width - 8, 112);
+            _btnHardenSecurity.Location = new Point(_btnSetPin.Left - _btnHardenSecurity.Width - 8, 112);
 
-            int biosTop = 370;
-            int biosH = Math.Max(160, _powerGridHost.ClientSize.Height - biosTop - 6);
+            _cardHdmiWake.Bounds = new Rectangle(0, 414, w, 130);
+            _lblHdmiMonitorInfo.Width = w - 32;
+            _btnTestHdmiWake.Location = new Point(w - _btnTestHdmiWake.Width - 16, 86);
+            _btnWakeMonitorNow.Location = new Point(_btnTestHdmiWake.Left - _btnWakeMonitorNow.Width - 8, 86);
+            _chkAutoWakeHdmi.Width = Math.Max(220, _btnWakeMonitorNow.Left - 24);
+            _chkPreWakeHdmi.Width = Math.Max(220, _btnWakeMonitorNow.Left - 24);
+
+            int biosTop = 554;
+            int biosH = Math.Max(180, _powerGridHost.ClientSize.Height - biosTop - 6);
             _cardBios.Bounds = new Rectangle(0, biosTop, w, biosH);
             _txtBiosGuide.Bounds = new Rectangle(16, 40, w - 32, biosH - 54);
         }
@@ -1133,9 +1360,18 @@ namespace UltimateAlarm.UI
                 _pages[i].Visible = (i == idx);
                 _navButtons[i].Active = (i == idx);
             }
-            if (idx == 2) LayoutPowerPage();
-            if (idx == 3) LoadLogsTail();
-            if (idx == 1 || idx == 2) RefreshFromService(true);
+            if (idx == PagePower)
+            {
+                LayoutPowerPage();
+                RefreshHdmiMonitorProbe();
+            }
+            if (idx == PageWidget)
+            {
+                LayoutWidgetPage();
+                if (_widgetPreviewPanel != null) _widgetPreviewPanel.Invalidate();
+            }
+            if (idx == PageLogs) LoadLogsTail();
+            if (idx == PageAudio || idx == PagePower) RefreshFromService(true);
         }
 
         public void SwitchTheme(string themeId, bool persist)
@@ -1207,6 +1443,14 @@ namespace UltimateAlarm.UI
                 RefreshFromService(false);
             }
             UpdateClockAndCountdown();
+            if (_desktopWidget != null && !_desktopWidget.IsDisposed)
+            {
+                _desktopWidget.RefreshTheme();
+            }
+            if (_widgetPreviewPanel != null)
+            {
+                _widgetPreviewPanel.Invalidate();
+            }
             Invalidate(true);
             Update();
 
@@ -1236,6 +1480,10 @@ namespace UltimateAlarm.UI
             else if (ctrl is Panel && ctrl != _sidebarPanel && ctrl != _themePanel && ctrl != _sidebarFooter && ctrl != _ringAlertStrip)
             {
                 string tag = ctrl.Tag as string;
+                if (tag == "WIDGET_PREVIEW")
+                {
+                    return;
+                }
                 if (tag == "SURFACE") ctrl.BackColor = UiTheme.BgSurface;
                 else if (ctrl == _audioDivider) ctrl.BackColor = UiTheme.BorderSubtle;
                 else if (ctrl.Parent is CardPanel) ctrl.BackColor = UiTheme.BgSurface;
@@ -1528,6 +1776,8 @@ namespace UltimateAlarm.UI
                     _lblNextAlarm.ForeColor = UiTheme.TextMuted;
                 }
             }
+
+            UpdateAlarmCardCountdowns(now);
         }
 
         private void RefreshFromService(bool includeDiagnostics)
@@ -1643,8 +1893,27 @@ namespace UltimateAlarm.UI
                 PopulateDiagnostics(resp.Diagnostics, resp.Config);
             }
 
+            if (resp.Config != null)
+            {
+                DesktopWidgetConfig incomingWidget = resp.Config.GetWidgetConfig();
+                string incomingWidgetSig = JsonHelper.Serialize(incomingWidget);
+                if (!string.Equals(incomingWidgetSig, _lastWidgetConfigSig, StringComparison.Ordinal))
+                {
+                    _lastWidgetConfigSig = incomingWidgetSig;
+                    _widgetConfig = incomingWidget.Clone();
+                    SyncWidgetControlsFromConfig();
+                    ApplyWidgetState(false);
+                }
+            }
+
             if (resp.ActiveRing != null && !resp.ActiveRing.IsTest)
             {
+                if (_consoleDisplayState != 1 && (resp.Config == null || resp.Config.AutoWakeHdmiMonitor) &&
+                    !string.Equals(_lastDisplayWakeOcc, resp.ActiveRing.OccurrenceKey, StringComparison.Ordinal))
+                {
+                    _lastDisplayWakeOcc = resp.ActiveRing.OccurrenceKey ?? "";
+                    ThreadPool.QueueUserWorkItem(delegate { DisplayWakeManager.WakeMonitors(true, true); });
+                }
                 if (!string.Equals(_activeChallengeOccurrence, resp.ActiveRing.OccurrenceKey, StringComparison.Ordinal))
                 {
                     _activeChallengeOccurrence = resp.ActiveRing.OccurrenceKey;
@@ -1654,13 +1923,15 @@ namespace UltimateAlarm.UI
             else
             {
                 _activeChallengeOccurrence = "";
+                _lastDisplayWakeOcc = "";
                 if (_challengeForm != null && !_challengeForm.IsDisposed)
                 {
-                    _challengeForm.Close();
+                    _challengeForm.ForceCloseFromService();
                     _challengeForm = null;
                 }
             }
             UpdateClockAndCountdown();
+            PushLiveStateToWidget();
         }
 
         private static void DisposeAndClearControls(Control host)
@@ -1677,6 +1948,7 @@ namespace UltimateAlarm.UI
         private void RebuildAlarmCards(AlarmConfig cfg)
         {
             _alarmsListHost.SuspendLayout();
+            _alarmCountdowns.Clear();
             DisposeAndClearControls(_alarmsListHost);
 
             int count = (cfg != null && cfg.Alarms != null) ? cfg.Alarms.Count : 0;
@@ -1727,7 +1999,10 @@ namespace UltimateAlarm.UI
                     Font = UiTheme.FontSubTitle,
                     ForeColor = a.Enabled ? UiTheme.TextPrimary : UiTheme.TextMuted,
                     Location = new Point(136, 17),
-                    Size = new Size(Math.Max(180, cardWidth - 360), 22)
+                    Size = new Size(Math.Max(150, cardWidth - 465), 22),
+                    Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                    AutoEllipsis = true,
+                    UseMnemonic = false
                 };
 
                 int alarmVol = a.VolumePercent > 0
@@ -1740,8 +2015,24 @@ namespace UltimateAlarm.UI
                     Font = UiTheme.FontSmall,
                     ForeColor = a.Enabled ? UiTheme.TextSecondary : UiTheme.TextMuted,
                     Location = new Point(136, 44),
-                    Size = new Size(Math.Max(220, cardWidth - 360), 20)
+                    Size = new Size(Math.Max(180, cardWidth - 465), 20),
+                    Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                    AutoEllipsis = true,
+                    UseMnemonic = false
                 };
+
+                Label lblEta = new Label
+                {
+                    Text = "",
+                    Font = UiTheme.FontSmallBold,
+                    ForeColor = UiTheme.AccentPrimary,
+                    Location = new Point(cardWidth - 318, 31),
+                    Size = new Size(112, 20),
+                    TextAlign = ContentAlignment.MiddleRight,
+                    Anchor = AnchorStyles.Top | AnchorStyles.Right,
+                    UseMnemonic = false
+                };
+                _alarmCountdowns.Add(new AlarmCountdownBinding(a, lblEta));
 
                 ModernToggleSwitch sw = new ModernToggleSwitch
                 {
@@ -1774,11 +2065,12 @@ namespace UltimateAlarm.UI
                 };
                 btnDel.Click += delegate { DeleteAlarm(alarmId); };
 
-                card.Controls.AddRange(new Control[] { lblTime, lblName, lblMeta, sw, btnEdit, btnDel });
+                card.Controls.AddRange(new Control[] { lblTime, lblName, lblMeta, lblEta, sw, btnEdit, btnDel });
                 _alarmsListHost.Controls.Add(card);
                 y += 92;
             }
             _alarmsListHost.ResumeLayout();
+            UpdateAlarmCardCountdowns(TrustedClock.GetNow(GetActiveTimeZoneId()));
         }
 
         private void PopulateAudioControls(AlarmConfig cfg, List<AudioDeviceInfo> devices, List<AudioDeviceInfo> activeTargets)
@@ -1949,6 +2241,8 @@ namespace UltimateAlarm.UI
             {
                 _chkTaskBackup.SetCheckedSilent(cfg == null || cfg.EnableTaskSchedulerWakeBackup);
                 _chkAutoLockOnBoot.SetCheckedSilent(cfg == null || cfg.AutoLockOnBoot);
+                if (_chkAutoWakeHdmi != null) _chkAutoWakeHdmi.SetCheckedSilent(cfg == null || cfg.AutoWakeHdmiMonitor);
+                if (_chkPreWakeHdmi != null) _chkPreWakeHdmi.SetCheckedSilent(cfg == null || cfg.PreWakeHdmiMonitor);
             }
             finally
             {
@@ -1989,12 +2283,20 @@ namespace UltimateAlarm.UI
                 startupState);
 
             string pinState = (cfg != null && !string.IsNullOrEmpty(cfg.DismissPinHash)) ? "Configured (PBKDF2)" : "Not set";
+            string binAcl = d.ServiceBinaryHardened ? "Hardened" : "Writable";
+            string dataAcl = d.DataFolderHardened ? "Protected" : "Writable";
+            string sealTxt = d.ConfigIntegrityValid ? "Verified" : "Unsealed";
+            string chgTxt = d.ServerChallengeEnforced ? "Server-Enforced" : "Local";
             _lblSecuritySummary.Text = string.Format(
-                "Auth Mode: {0}  ·  Windows Auto-Logon: {1} ({2})  ·  Dismiss PIN: {3}",
+                "Auth Mode: {0}  ·  Auto-Logon: {1} ({2})  ·  Dismiss PIN: {3}\nBinary ACL: {4}  ·  Data ACL: {5}  ·  Config Seal: {6}  ·  Challenge: {7}",
                 cfg != null ? cfg.AuthMode : "LocalSystem",
                 d.AutoLogonEnabled ? "Enabled" : "Disabled",
                 string.IsNullOrEmpty(d.AutoLogonUser) ? "N/A" : d.AutoLogonUser,
-                pinState);
+                pinState,
+                binAcl,
+                dataAcl,
+                sealTxt,
+                chgTxt);
 
             _txtBiosGuide.Text = d.BiosRtcGuide ?? "";
         }
@@ -2087,6 +2389,12 @@ namespace UltimateAlarm.UI
         private void ToggleAlarm(string id, bool enabled)
         {
             ServiceStatusResponse resp = IpcProtocol.SendRequest(new IpcRequest { Command = "TOGGLE_ALARM", AlarmId = id, BoolFlag = enabled }, 1200);
+            if (resp != null && !resp.Success && resp.Config != null && !string.IsNullOrEmpty(resp.Error))
+            {
+                MessageBox.Show(resp.Error, "Protected Action", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                RefreshFromService(true);
+                return;
+            }
             if (resp == null || !resp.Success)
             {
                 AlarmConfig cfg = _offlineStore.LoadConfig();
@@ -2105,6 +2413,12 @@ namespace UltimateAlarm.UI
         private void DeleteAlarm(string id)
         {
             ServiceStatusResponse resp = IpcProtocol.SendRequest(new IpcRequest { Command = "DELETE_ALARM", AlarmId = id }, 1200);
+            if (resp != null && !resp.Success && resp.Config != null && !string.IsNullOrEmpty(resp.Error))
+            {
+                MessageBox.Show(resp.Error, "Protected Action", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                RefreshFromService(true);
+                return;
+            }
             if (resp == null || !resp.Success)
             {
                 AlarmConfig cfg = _offlineStore.LoadConfig();
@@ -2173,6 +2487,12 @@ namespace UltimateAlarm.UI
         {
             int vol = AudioRouter.ClampVolumePercent(_numDefaultVolume.Value);
             ServiceStatusResponse resp = IpcProtocol.SendRequest(new IpcRequest { Command = "SET_AUDIO_POLICY", StringParam = "VOLUME", IntParam = vol }, 1200);
+            if (resp != null && !resp.Success && resp.Config != null && !string.IsNullOrEmpty(resp.Error))
+            {
+                MessageBox.Show(resp.Error, "Protected Action", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                RefreshFromService(true);
+                return;
+            }
             if (resp == null || !resp.Success)
             {
                 AlarmConfig cfg = _offlineStore.LoadConfig();
@@ -2187,6 +2507,12 @@ namespace UltimateAlarm.UI
             DeviceChoice choice = _cmbPinnedSpeaker.SelectedItem as DeviceChoice;
             string id = choice != null ? choice.Id : "";
             ServiceStatusResponse resp = IpcProtocol.SendRequest(new IpcRequest { Command = "SET_PINNED_SPEAKER", DeviceId = id }, 1200);
+            if (resp != null && !resp.Success && resp.Config != null && !string.IsNullOrEmpty(resp.Error))
+            {
+                MessageBox.Show(resp.Error, "Protected Action", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                RefreshFromService(true);
+                return;
+            }
             if (resp == null || !resp.Success)
             {
                 AlarmConfig cfg = _offlineStore.LoadConfig();
@@ -2224,6 +2550,12 @@ namespace UltimateAlarm.UI
         {
             if (_suppressEvents) return;
             ServiceStatusResponse resp = IpcProtocol.SendRequest(new IpcRequest { Command = "SET_AUDIO_POLICY", StringParam = kind, BoolFlag = value }, 1200);
+            if (resp != null && !resp.Success && resp.Config != null && !string.IsNullOrEmpty(resp.Error))
+            {
+                MessageBox.Show(resp.Error, "Protected Action", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                RefreshFromService(true);
+                return;
+            }
             if (resp == null || !resp.Success)
             {
                 AlarmConfig cfg = _offlineStore.LoadConfig();
@@ -2232,6 +2564,8 @@ namespace UltimateAlarm.UI
                 if (kind == "RINGALL") cfg.RingAllOutputDevices = value;
                 if (kind == "TASKBACKUP") cfg.EnableTaskSchedulerWakeBackup = value;
                 if (kind == "AUTOLOCK") cfg.AutoLockOnBoot = value;
+                if (kind == "AUTOWAKEHDMI") cfg.AutoWakeHdmiMonitor = value;
+                if (kind == "PREWAKEHDMI") cfg.PreWakeHdmiMonitor = value;
                 _offlineStore.SaveConfig(cfg);
             }
             RefreshFromService(true);
@@ -2340,8 +2674,88 @@ namespace UltimateAlarm.UI
 
         private void SendSimpleCommand(string command)
         {
+            if (string.Equals(command, "DISMISS", StringComparison.OrdinalIgnoreCase) &&
+                _lastStatus != null && _lastStatus.ActiveRing != null && !_lastStatus.ActiveRing.IsTest)
+            {
+                OpenOrFocusChallenge();
+                return;
+            }
             IpcProtocol.SendRequest(new IpcRequest { Command = command }, 1200);
             RefreshFromService(false);
+        }
+
+        private void RunHardenSecurityAction()
+        {
+            ServiceStatusResponse resp = IpcProtocol.SendRequest(new IpcRequest { Command = "HARDEN_SECURITY" }, 3000);
+            if (resp != null && resp.Success)
+            {
+                MessageBox.Show(
+                    "Security Hardening Applied:\n\n" + (string.IsNullOrEmpty(resp.Error) ? "ACLs & DPAPI Config Integrity Seal updated." : resp.Error),
+                    "Security Hardened",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+                RefreshFromService(true);
+                return;
+            }
+
+            if (SecurityHelper.IsAdministrator())
+            {
+                string log, err;
+                if (SecurityHelper.HardenFileSystemAcls(out log, out err))
+                {
+                    MessageBox.Show("Security Hardening Applied:\n\n" + log, "Security Hardened", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+                else
+                {
+                    MessageBox.Show(err, "Security Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+                RefreshFromService(true);
+                return;
+            }
+
+            MessageBox.Show(
+                (resp != null && !string.IsNullOrEmpty(resp.Error))
+                    ? resp.Error
+                    : "Run UltimateAlarm as Administrator or start UltimateAlarmService to harden system ACLs.",
+                "Administrator Required",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+        }
+
+        private void OpenPinConfigDialog()
+        {
+            bool hasExisting = _lastStatus != null && _lastStatus.Config != null && !string.IsNullOrEmpty(_lastStatus.Config.DismissPinHash);
+            using (PinConfigDialog dlg = new PinConfigDialog(hasExisting))
+            {
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+
+                string nextPin = dlg.ClearRequested ? "" : dlg.NewPin;
+                ServiceStatusResponse resp = IpcProtocol.SendRequest(new IpcRequest
+                {
+                    Command = "SET_DISMISS_PIN",
+                    StringParam = nextPin,
+                    SecondaryParam = dlg.CurrentPin ?? ""
+                }, 2000);
+
+                if (resp != null && resp.Success)
+                {
+                    MessageBox.Show(
+                        dlg.ClearRequested ? "Dismiss PIN cleared." : "Dismiss PIN saved using PBKDF2-HMAC-SHA256 (150,000 iterations).",
+                        "PIN Updated",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Information);
+                    RefreshFromService(true);
+                    return;
+                }
+
+                if (resp != null && !resp.Success && resp.Config != null && !string.IsNullOrEmpty(resp.Error))
+                {
+                    MessageBox.Show(resp.Error, "PIN Update Rejected", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+
+                MessageBox.Show("UltimateAlarmService is offline; start the service to update the Dismiss PIN securely.", "Service Offline", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
         }
 
         private void OpenOrFocusChallenge()
@@ -2369,6 +2783,1052 @@ namespace UltimateAlarm.UI
             public readonly string Text;
             public DeviceChoice(string id, string text) { Id = id; Text = text; }
             public override string ToString() { return Text; }
+        }
+
+        private sealed class AlarmCountdownBinding
+        {
+            public readonly AlarmItem Alarm;
+            public readonly Label Label;
+            public AlarmCountdownBinding(AlarmItem alarm, Label label)
+            {
+                Alarm = alarm;
+                Label = label;
+            }
+        }
+
+        private void UpdateAlarmCardCountdowns(DateTime now)
+        {
+            for (int i = 0; i < _alarmCountdowns.Count; i++)
+            {
+                AlarmCountdownBinding b = _alarmCountdowns[i];
+                if (b.Label == null || b.Label.IsDisposed || b.Alarm == null) continue;
+                if (!b.Alarm.Enabled)
+                {
+                    b.Label.Text = "Off";
+                    b.Label.ForeColor = UiTheme.TextMuted;
+                    continue;
+                }
+
+                bool isSnoozed = false;
+                if (!string.IsNullOrEmpty(b.Alarm.SnoozeUntilIso))
+                {
+                    DateTime snz;
+                    if (DateTime.TryParseExact(b.Alarm.SnoozeUntilIso, "yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture, DateTimeStyles.None, out snz) && snz > now)
+                    {
+                        isSnoozed = true;
+                    }
+                }
+
+                DateTime? next = b.Alarm.GetNextScheduledTime(now);
+                if (!next.HasValue)
+                {
+                    b.Label.Text = "";
+                    continue;
+                }
+
+                TimeSpan diff = next.Value - now;
+                if (diff.TotalSeconds < 0) diff = TimeSpan.Zero;
+                string eta;
+                if (diff.TotalDays >= 1.0)
+                {
+                    eta = string.Format(CultureInfo.InvariantCulture, "{0}d {1}h", (int)diff.TotalDays, diff.Hours);
+                }
+                else if (diff.TotalHours >= 1.0)
+                {
+                    eta = string.Format(CultureInfo.InvariantCulture, "{0}h {1}m", (int)diff.TotalHours, diff.Minutes);
+                }
+                else
+                {
+                    eta = string.Format(CultureInfo.InvariantCulture, "{0}m {1}s", diff.Minutes, diff.Seconds);
+                }
+
+                b.Label.Text = isSnoozed ? ("Snooze " + eta) : ("in " + eta);
+                b.Label.ForeColor = isSnoozed ? UiTheme.WarnAmber : UiTheme.AccentPrimary;
+            }
+        }
+
+        private void ShowQuickTimerMenu()
+        {
+            if (_btnQuickTimer == null) return;
+            ContextMenuStrip menu = new ContextMenuStrip();
+            menu.ShowImageMargin = false;
+            menu.ShowCheckMargin = false;
+            menu.BackColor = UiTheme.BgMenu;
+            menu.ForeColor = UiTheme.TextPrimary;
+            menu.Font = UiTheme.FontBody;
+            menu.Renderer = new QuickMenuRenderer();
+
+            int[] mins = new int[] { 5, 10, 15, 25, 30, 45, 60 };
+            string[] names = new string[]
+            {
+                "+5 minutes",
+                "+10 minutes",
+                "+15 minutes",
+                "+25 minutes (Pomodoro)",
+                "+30 minutes",
+                "+45 minutes",
+                "+60 minutes"
+            };
+            for (int i = 0; i < mins.Length; i++)
+            {
+                int m = mins[i];
+                string lbl = m == 25 ? "Focus Timer (25m)" : string.Format(CultureInfo.InvariantCulture, "Quick Timer ({0}m)", m);
+                menu.Items.Add(names[i], null, delegate { CreateQuickTimerAlarm(m, lbl); });
+            }
+            menu.Closed += delegate
+            {
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    if (!menu.IsDisposed) menu.Dispose();
+                });
+            };
+            menu.Show(_btnQuickTimer, new Point(0, _btnQuickTimer.Height + 4));
+        }
+
+        private void CreateQuickTimerAlarm(int minutes, string label)
+        {
+            string tzId = GetActiveTimeZoneId();
+            DateTime now = TrustedClock.GetNow(tzId);
+            DateTime target = now.AddMinutes(minutes);
+            if (target.Second >= 30)
+            {
+                target = target.AddMinutes(1);
+            }
+
+            AlarmItem item = new AlarmItem();
+            item.Label = label;
+            item.Hour = target.Hour;
+            item.Minute = target.Minute;
+            item.DaysOfWeek = new int[0];
+            item.OneShotDate = target.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            item.Enabled = true;
+            item.ChallengeType = "None";
+            item.SoundPreset = "KlaxonPulse";
+            SaveAlarmItem(item);
+        }
+
+        private void RefreshHdmiMonitorProbe()
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string summary = DisplayWakeManager.ProbeMonitorsSummary();
+                try
+                {
+                    if (!IsDisposed && IsHandleCreated)
+                    {
+                        BeginInvoke((Action)delegate
+                        {
+                            if (_lblHdmiMonitorInfo != null && !_lblHdmiMonitorInfo.IsDisposed)
+                            {
+                                _lblHdmiMonitorInfo.Text = summary;
+                            }
+                        });
+                    }
+                }
+                catch { }
+            });
+        }
+
+        private void RunWakeMonitorNowAction()
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                DisplayWakeReport rep = DisplayWakeManager.WakeMonitors(true, false);
+                IpcProtocol.SendRequest(new IpcRequest { Command = "WAKE_DISPLAY", BoolFlag = true }, 1500);
+                try
+                {
+                    if (!IsDisposed && IsHandleCreated)
+                    {
+                        BeginInvoke((Action)delegate
+                        {
+                            if (_lblHdmiMonitorInfo != null && !_lblHdmiMonitorInfo.IsDisposed)
+                            {
+                                _lblHdmiMonitorInfo.Text = "Wake signal sent: " + rep.Summary;
+                            }
+                        });
+                    }
+                }
+                catch { }
+            });
+        }
+
+        private void RunTestHdmiWakeAction()
+        {
+            DialogResult res = MessageBox.Show(
+                "This test will put your monitor(s) into DPMS standby/off for 4 seconds, then automatically wake them using UltimateAlarm's 5-layer HDMI wake engine.\n\n" +
+                "Continue?",
+                "Test HDMI Monitor Auto-Wake",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question);
+            if (res != DialogResult.Yes) return;
+
+            if (_btnTestHdmiWake != null) _btnTestHdmiWake.Enabled = false;
+            if (_lblHdmiMonitorInfo != null) _lblHdmiMonitorInfo.Text = "Putting display into standby for 4 seconds...";
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                DisplayWakeManager.PutMonitorsToSleep();
+                Thread.Sleep(4000);
+                DisplayWakeReport rep = DisplayWakeManager.WakeMonitors(true, true);
+                try
+                {
+                    if (!IsDisposed && IsHandleCreated)
+                    {
+                        BeginInvoke((Action)delegate
+                        {
+                            if (_btnTestHdmiWake != null) _btnTestHdmiWake.Enabled = true;
+                            if (_lblHdmiMonitorInfo != null)
+                            {
+                                _lblHdmiMonitorInfo.Text = "Auto-Wake complete: " + rep.Summary;
+                            }
+                            MessageBox.Show(
+                                "Monitor auto-wake sequence completed!\n\n" + rep.Summary,
+                                "HDMI Auto-Wake Test Result",
+                                MessageBoxButtons.OK,
+                                MessageBoxIcon.Information);
+                        });
+                    }
+                }
+                catch { }
+            });
+        }
+
+        private sealed class QuickMenuRenderer : ToolStripProfessionalRenderer
+        {
+            protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
+            {
+                using (SolidBrush br = new SolidBrush(UiTheme.BgMenu))
+                {
+                    e.Graphics.FillRectangle(br, e.AffectedBounds);
+                }
+            }
+
+            protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
+            {
+                using (Pen p = new Pen(UiTheme.BorderStrong, 1f))
+                {
+                    e.Graphics.DrawRectangle(p, 0, 0, e.AffectedBounds.Width - 1, e.AffectedBounds.Height - 1);
+                }
+            }
+
+            protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+            {
+                Color bg = e.Item.Selected ? UiTheme.BgMenuHover : UiTheme.BgMenu;
+                using (SolidBrush br = new SolidBrush(bg))
+                {
+                    e.Graphics.FillRectangle(br, new Rectangle(2, 1, e.Item.Width - 4, e.Item.Height - 2));
+                }
+            }
+
+            protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+            {
+                e.TextColor = e.Item.Enabled ? UiTheme.TextPrimary : UiTheme.TextMuted;
+                base.OnRenderItemText(e);
+            }
+        }
+
+        private sealed class BufferedPanel : Panel
+        {
+            public BufferedPanel()
+            {
+                DoubleBuffered = true;
+                SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            }
+        }
+
+        private Panel BuildWidgetPage()
+        {
+            Panel page = new Panel { BackColor = UiTheme.BgCanvas };
+
+            Panel header = new Panel { Dock = DockStyle.Top, Height = 54, BackColor = UiTheme.BgCanvas };
+            Label lblTitle = new Label
+            {
+                Text = "Desktop Clock Widget",
+                Font = UiTheme.FontTitle,
+                ForeColor = UiTheme.TextPrimary,
+                Location = new Point(0, 0),
+                UseMnemonic = false,
+                AutoSize = true
+            };
+            Label lblSub = new Label
+            {
+                Text = "Minimal live digital clock pinned cleanly to your Windows desktop with live weather and next-alarm status.",
+                Font = UiTheme.FontBody,
+                ForeColor = UiTheme.TextSecondary,
+                Location = new Point(0, 28),
+                UseMnemonic = false,
+                AutoSize = true
+            };
+            ModernButton btnResetPos = new ModernButton
+            {
+                Text = "Reset Position",
+                Glyph = UiGlyph.Refresh,
+                Tone = ButtonTone.Secondary,
+                Size = new Size(134, 32),
+                Anchor = AnchorStyles.Top | AnchorStyles.Right,
+                Location = new Point(header.Width - 134, 6)
+            };
+            btnResetPos.Click += delegate { CenterWidgetOnDesktop(); };
+            header.Resize += delegate { btnResetPos.Left = header.Width - btnResetPos.Width; };
+            header.Controls.AddRange(new Control[] { lblTitle, lblSub, btnResetPos });
+
+            _widgetScrollHost = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = UiTheme.BgCanvas };
+            UiTheme.ApplyDarkScrollbars(_widgetScrollHost);
+            _widgetScrollHost.Resize += delegate { LayoutWidgetPage(); };
+
+            // Card 1: Live Preview & Master Toggle
+            _cardWidgetPreview = new CardPanel();
+            _widgetPreviewPanel = new BufferedPanel
+            {
+                Location = new Point(18, 16),
+                Size = new Size(340, 152),
+                Tag = "WIDGET_PREVIEW"
+            };
+            _widgetPreviewPanel.Paint += PaintWidgetPreview;
+
+            Label lblMasterTitle = new Label
+            {
+                Text = "Show Live Clock on Desktop",
+                Font = UiTheme.FontSubTitle,
+                ForeColor = UiTheme.TextPrimary,
+                Location = new Point(378, 18),
+                AutoSize = true,
+                UseMnemonic = false
+            };
+            _swWidgetEnabled = new ModernToggleSwitch
+            {
+                Location = new Point(620, 18)
+            };
+            _swWidgetEnabled.CheckedChanged += delegate
+            {
+                if (_suppressEvents) return;
+                MutateWidgetConfig(delegate(DesktopWidgetConfig c) { c.Enabled = _swWidgetEnabled.Checked; }, true);
+            };
+
+            _lblWidgetStatus = new Label
+            {
+                Text = "Active on desktop  \u00B7  Drag anywhere, right-click for quick menu",
+                Font = UiTheme.FontBody,
+                ForeColor = UiTheme.TextSecondary,
+                Location = new Point(378, 50),
+                Size = new Size(360, 22),
+                AutoEllipsis = true,
+                UseMnemonic = false
+            };
+
+            _lblWidgetWeatherStatus = new Label
+            {
+                Text = "Weather: Fetching live conditions...",
+                Font = UiTheme.FontSmall,
+                ForeColor = UiTheme.TextMuted,
+                Location = new Point(378, 76),
+                Size = new Size(360, 20),
+                AutoEllipsis = true,
+                UseMnemonic = false
+            };
+
+            _btnWidgetCenter = new ModernButton
+            {
+                Text = "Center on Desktop",
+                Tone = ButtonTone.Secondary,
+                Size = new Size(156, 32),
+                Location = new Point(378, 114)
+            };
+            _btnWidgetCenter.Click += delegate { CenterWidgetOnDesktop(); };
+
+            _btnWidgetRefreshWeather = new ModernButton
+            {
+                Text = "Refresh Weather",
+                Glyph = UiGlyph.Refresh,
+                Tone = ButtonTone.Secondary,
+                Size = new Size(152, 32),
+                Location = new Point(544, 114)
+            };
+            _btnWidgetRefreshWeather.Click += delegate { TriggerWeatherRefresh(true); };
+
+            _cardWidgetPreview.Controls.AddRange(new Control[]
+            {
+                _widgetPreviewPanel, lblMasterTitle, _swWidgetEnabled,
+                _lblWidgetStatus, _lblWidgetWeatherStatus,
+                _btnWidgetCenter, _btnWidgetRefreshWeather
+            });
+
+            // Card 2: Appearance & Typography
+            _cardWidgetAppearance = new CardPanel();
+            Label hApp = new Label
+            {
+                Text = "Appearance & Typography",
+                Font = UiTheme.FontSubTitle,
+                ForeColor = UiTheme.TextPrimary,
+                Location = new Point(18, 14),
+                AutoSize = true,
+                UseMnemonic = false
+            };
+
+            Label lblStyle = new Label { Text = "Style", Font = UiTheme.FontBodyBold, ForeColor = UiTheme.TextSecondary, Location = new Point(18, 50), AutoSize = true };
+            _cmbWidgetStyle = new ModernComboBox { Location = new Point(132, 44), Width = 180 };
+            _cmbWidgetStyle.AddItems("Minimal", "Frosted", "Glow");
+            _cmbWidgetStyle.SelectedIndexChanged += delegate
+            {
+                if (_suppressEvents) return;
+                string val = _cmbWidgetStyle.SelectedItem != null ? _cmbWidgetStyle.SelectedItem.ToString() : "Minimal";
+                MutateWidgetConfig(delegate(DesktopWidgetConfig c) { c.Style = val; }, false);
+            };
+
+            Label lblFont = new Label { Text = "Font", Font = UiTheme.FontBodyBold, ForeColor = UiTheme.TextSecondary, Location = new Point(340, 50), AutoSize = true };
+            _cmbWidgetFont = new ModernComboBox { Location = new Point(406, 44), Width = 180 };
+            _cmbWidgetFont.AddItems("Light", "Clean", "Geometric", "Mono");
+            _cmbWidgetFont.SelectedIndexChanged += delegate
+            {
+                if (_suppressEvents) return;
+                string val = _cmbWidgetFont.SelectedItem != null ? _cmbWidgetFont.SelectedItem.ToString() : "Light";
+                MutateWidgetConfig(delegate(DesktopWidgetConfig c) { c.FontStyle = val; }, false);
+            };
+
+            Label lblColor = new Label { Text = "Tint", Font = UiTheme.FontBodyBold, ForeColor = UiTheme.TextSecondary, Location = new Point(18, 92), AutoSize = true };
+            _cmbWidgetColor = new ModernComboBox { Location = new Point(132, 86), Width = 180 };
+            _cmbWidgetColor.AddItems("White", "Warm", "Ice", "Accent");
+            _cmbWidgetColor.SelectedIndexChanged += delegate
+            {
+                if (_suppressEvents) return;
+                string val = _cmbWidgetColor.SelectedItem != null ? _cmbWidgetColor.SelectedItem.ToString() : "White";
+                MutateWidgetConfig(delegate(DesktopWidgetConfig c) { c.ColorMode = val; }, false);
+            };
+
+            Label lblScale = new Label { Text = "Clock Size", Font = UiTheme.FontBodyBold, ForeColor = UiTheme.TextSecondary, Location = new Point(18, 134), AutoSize = true };
+            _trkWidgetScale = new ModernSlider { Location = new Point(126, 129), Width = 360, Minimum = 60, Maximum = 180, Value = 100 };
+            _lblWidgetScaleVal = new Label { Text = "100%", Font = UiTheme.FontBodyBold, ForeColor = UiTheme.TextPrimary, Location = new Point(500, 134), Size = new Size(56, 22) };
+            _trkWidgetScale.Scroll += delegate
+            {
+                _lblWidgetScaleVal.Text = _trkWidgetScale.Value + "%";
+                if (_suppressEvents) return;
+                int v = _trkWidgetScale.Value;
+                MutateWidgetConfig(delegate(DesktopWidgetConfig c) { c.ScalePercent = v; }, false);
+            };
+
+            Label lblOpacity = new Label { Text = "Opacity", Font = UiTheme.FontBodyBold, ForeColor = UiTheme.TextSecondary, Location = new Point(18, 174), AutoSize = true };
+            _trkWidgetOpacity = new ModernSlider { Location = new Point(126, 169), Width = 360, Minimum = 40, Maximum = 100, Value = 96 };
+            _lblWidgetOpacityVal = new Label { Text = "96%", Font = UiTheme.FontBodyBold, ForeColor = UiTheme.TextPrimary, Location = new Point(500, 174), Size = new Size(56, 22) };
+            _trkWidgetOpacity.Scroll += delegate
+            {
+                _lblWidgetOpacityVal.Text = _trkWidgetOpacity.Value + "%";
+                if (_suppressEvents) return;
+                int v = _trkWidgetOpacity.Value;
+                MutateWidgetConfig(delegate(DesktopWidgetConfig c) { c.OpacityPercent = v; }, false);
+            };
+
+            _cardWidgetAppearance.Controls.AddRange(new Control[]
+            {
+                hApp, lblStyle, _cmbWidgetStyle, lblFont, _cmbWidgetFont,
+                lblColor, _cmbWidgetColor,
+                lblScale, _trkWidgetScale, _lblWidgetScaleVal,
+                lblOpacity, _trkWidgetOpacity, _lblWidgetOpacityVal
+            });
+
+            // Card 3: Clock, Weather & Desktop Behaviour
+            _cardWidgetBehavior = new CardPanel();
+            Label hBeh = new Label
+            {
+                Text = "Clock Content, Weather & Desktop Behaviour",
+                Font = UiTheme.FontSubTitle,
+                ForeColor = UiTheme.TextPrimary,
+                Location = new Point(18, 14),
+                AutoSize = true,
+                UseMnemonic = false
+            };
+
+            _chkWidget24h = new ModernCheckBox { Text = "Use 24-hour format (e.g. 21:30)", Location = new Point(18, 46), Size = new Size(280, 24), ForeColor = UiTheme.TextPrimary };
+            _chkWidget24h.CheckedChanged += delegate
+            {
+                if (_suppressEvents) return;
+                MutateWidgetConfig(delegate(DesktopWidgetConfig c) { c.Use24Hour = _chkWidget24h.Checked; }, false);
+            };
+
+            _chkWidgetSeconds = new ModernCheckBox { Text = "Show seconds (:ss)", Location = new Point(340, 46), Size = new Size(260, 24), ForeColor = UiTheme.TextSecondary };
+            _chkWidgetSeconds.CheckedChanged += delegate
+            {
+                if (_suppressEvents) return;
+                MutateWidgetConfig(delegate(DesktopWidgetConfig c) { c.ShowSeconds = _chkWidgetSeconds.Checked; }, false);
+            };
+
+            _chkWidgetDate = new ModernCheckBox { Text = "Show date sub-line (e.g. Tue, Mar 19)", Location = new Point(18, 76), Size = new Size(280, 24), ForeColor = UiTheme.TextPrimary };
+            _chkWidgetDate.CheckedChanged += delegate
+            {
+                if (_suppressEvents) return;
+                MutateWidgetConfig(delegate(DesktopWidgetConfig c) { c.ShowDate = _chkWidgetDate.Checked; }, false);
+            };
+
+            _chkWidgetNextAlarm = new ModernCheckBox { Text = "Show next armed alarm time", Location = new Point(340, 76), Size = new Size(260, 24), ForeColor = UiTheme.TextSecondary };
+            _chkWidgetNextAlarm.CheckedChanged += delegate
+            {
+                if (_suppressEvents) return;
+                MutateWidgetConfig(delegate(DesktopWidgetConfig c) { c.ShowNextAlarm = _chkWidgetNextAlarm.Checked; }, false);
+            };
+
+            _chkWidgetWeather = new ModernCheckBox { Text = "Show live weather & temperature", Location = new Point(18, 108), Size = new Size(260, 24), ForeColor = UiTheme.TextPrimary };
+            _chkWidgetWeather.CheckedChanged += delegate
+            {
+                if (_suppressEvents) return;
+                bool showW = _chkWidgetWeather.Checked;
+                MutateWidgetConfig(delegate(DesktopWidgetConfig c) { c.ShowWeather = showW; }, false);
+                if (showW) TriggerWeatherRefresh(false);
+            };
+
+            _cmbWidgetTempUnit = new ModernComboBox { Location = new Point(290, 104), Width = 92 };
+            _cmbWidgetTempUnit.AddItems("\u00B0C", "\u00B0F");
+            _cmbWidgetTempUnit.SelectedIndexChanged += delegate
+            {
+                if (_suppressEvents) return;
+                string u = (_cmbWidgetTempUnit.SelectedIndex == 1) ? "F" : "C";
+                MutateWidgetConfig(delegate(DesktopWidgetConfig c) { c.TempUnit = u; }, false);
+            };
+
+            _lblWidgetCity = new Label
+            {
+                Text = "City (blank = Auto)",
+                Font = UiTheme.FontBodyBold,
+                ForeColor = UiTheme.TextSecondary,
+                Location = new Point(18, 149),
+                AutoSize = true,
+                UseMnemonic = false
+            };
+            _txtWidgetCity = new ModernTextBox
+            {
+                Location = new Point(156, 142),
+                Size = new Size(226, 32)
+            };
+            _txtWidgetCity.Inner.KeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Enter)
+                {
+                    e.SuppressKeyPress = true;
+                    ApplyWidgetCityOverride();
+                }
+            };
+            _btnWidgetApplyCity = new ModernButton
+            {
+                Text = "Apply City",
+                Tone = ButtonTone.Secondary,
+                Size = new Size(106, 32),
+                Location = new Point(392, 142)
+            };
+            _btnWidgetApplyCity.Click += delegate { ApplyWidgetCityOverride(); };
+
+            _chkWidgetTopMost = new ModernCheckBox { Text = "Always on top of other windows (unchecked = pinned to desktop wallpaper)", Location = new Point(18, 186), Size = new Size(640, 24), ForeColor = UiTheme.TextSecondary };
+            _chkWidgetTopMost.CheckedChanged += delegate
+            {
+                if (_suppressEvents) return;
+                MutateWidgetConfig(delegate(DesktopWidgetConfig c) { c.AlwaysOnTop = _chkWidgetTopMost.Checked; }, false);
+            };
+
+            _chkWidgetLock = new ModernCheckBox { Text = "Lock widget position (prevents accidental dragging)", Location = new Point(18, 214), Size = new Size(400, 24), ForeColor = UiTheme.TextSecondary };
+            _chkWidgetLock.CheckedChanged += delegate
+            {
+                if (_suppressEvents) return;
+                MutateWidgetConfig(delegate(DesktopWidgetConfig c) { c.Locked = _chkWidgetLock.Checked; }, false);
+            };
+
+            _chkWidgetClickThrough = new ModernCheckBox { Text = "Click-through when locked (mouse clicks pass through to desktop icons)", Location = new Point(18, 242), Size = new Size(560, 24), ForeColor = UiTheme.TextSecondary };
+            _chkWidgetClickThrough.CheckedChanged += delegate
+            {
+                if (_suppressEvents) return;
+                MutateWidgetConfig(delegate(DesktopWidgetConfig c) { c.ClickThroughWhenLocked = _chkWidgetClickThrough.Checked; }, false);
+            };
+
+            _cardWidgetBehavior.Controls.AddRange(new Control[]
+            {
+                hBeh, _chkWidget24h, _chkWidgetSeconds, _chkWidgetDate, _chkWidgetNextAlarm,
+                _chkWidgetWeather, _cmbWidgetTempUnit,
+                _lblWidgetCity, _txtWidgetCity, _btnWidgetApplyCity,
+                _chkWidgetTopMost, _chkWidgetLock, _chkWidgetClickThrough
+            });
+
+            _widgetScrollHost.Controls.AddRange(new Control[] { _cardWidgetPreview, _cardWidgetAppearance, _cardWidgetBehavior });
+
+            page.Controls.Add(_widgetScrollHost);
+            page.Controls.Add(header);
+            LayoutWidgetPage();
+            return page;
+        }
+
+        private void LayoutWidgetPage()
+        {
+            if (_widgetScrollHost == null) return;
+            int scrollPad = _widgetScrollHost.VerticalScroll.Visible ? 18 : 2;
+            int w = Math.Max(560, _widgetScrollHost.ClientSize.Width - scrollPad);
+
+            _cardWidgetPreview.Bounds = new Rectangle(0, 4, w, 184);
+            int previewW = Math.Min(350, Math.Max(270, w / 2 - 28));
+            _widgetPreviewPanel.Bounds = new Rectangle(18, 16, previewW, 152);
+            int rightX = 18 + previewW + 22;
+            int rightW = Math.Max(220, w - rightX - 18);
+
+            // Position right-side master controls cleanly
+            foreach (Control c in _cardWidgetPreview.Controls)
+            {
+                if (c is Label && c != _lblWidgetStatus && c != _lblWidgetWeatherStatus)
+                {
+                    c.Location = new Point(rightX, 20);
+                }
+            }
+            _swWidgetEnabled.Location = new Point(Math.Max(rightX + 220, w - 62), 18);
+            _lblWidgetStatus.Bounds = new Rectangle(rightX, 50, rightW, 22);
+            _lblWidgetWeatherStatus.Bounds = new Rectangle(rightX, 76, rightW, 20);
+            _btnWidgetCenter.Location = new Point(rightX, 116);
+            _btnWidgetRefreshWeather.Location = new Point(rightX + _btnWidgetCenter.Width + 10, 116);
+
+            _cardWidgetAppearance.Bounds = new Rectangle(0, 200, w, 212);
+            int col2X = Math.Max(340, w / 2 + 10);
+            _cmbWidgetStyle.Width = Math.Max(130, col2X - 150);
+            _cmbWidgetColor.Width = _cmbWidgetStyle.Width;
+            foreach (Control c in _cardWidgetAppearance.Controls)
+            {
+                if (c is Label && c.Text == "Font") c.Location = new Point(col2X, 50);
+            }
+            _cmbWidgetFont.Location = new Point(col2X + 54, 44);
+            _cmbWidgetFont.Width = Math.Max(130, w - _cmbWidgetFont.Left - 20);
+
+            int sliderW = Math.Max(180, w - 210);
+            _trkWidgetScale.Width = sliderW;
+            _lblWidgetScaleVal.Location = new Point(_trkWidgetScale.Right + 14, 134);
+            _trkWidgetOpacity.Width = sliderW;
+            _lblWidgetOpacityVal.Location = new Point(_trkWidgetOpacity.Right + 14, 174);
+
+            _cardWidgetBehavior.Bounds = new Rectangle(0, 424, w, 282);
+            _chkWidgetSeconds.Location = new Point(col2X, 46);
+            _chkWidgetNextAlarm.Location = new Point(col2X, 76);
+            _cmbWidgetTempUnit.Location = new Point(_chkWidgetWeather.Right + 8, 104);
+            _chkWidgetTopMost.Width = Math.Max(260, w - 36);
+            _chkWidgetLock.Width = Math.Max(260, w - 36);
+            _chkWidgetClickThrough.Width = Math.Max(260, w - 36);
+        }
+
+        private void PaintWidgetPreview(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.HighQuality;
+            Rectangle r = _widgetPreviewPanel.ClientRectangle;
+            if (r.Width <= 0 || r.Height <= 0) return;
+
+            using (GraphicsPath clipPath = UiTheme.CreateRoundRect(new Rectangle(0, 0, r.Width - 1, r.Height - 1), 8))
+            {
+                Region oldClip = g.Clip;
+                g.SetClip(clipPath);
+
+                // Deep twilight desktop wallpaper gradient matching the minimal aesthetic reference
+                using (LinearGradientBrush wallBr = new LinearGradientBrush(
+                    r,
+                    Color.FromArgb(14, 27, 56),
+                    Color.FromArgb(8, 15, 32),
+                    LinearGradientMode.ForwardDiagonal))
+                {
+                    g.FillRectangle(wallBr, r);
+                }
+
+                // Soft atmospheric horizon glow
+                using (GraphicsPath glow = new GraphicsPath())
+                {
+                    glow.AddEllipse(-r.Width * 0.1f, -r.Height * 0.25f, r.Width * 1.2f, r.Height * 1.1f);
+                    using (PathGradientBrush pgb = new PathGradientBrush(glow))
+                    {
+                        pgb.CenterPoint = new PointF(r.Width * 0.45f, r.Height * 0.22f);
+                        pgb.CenterColor = Color.FromArgb(62, 54, 96, 168);
+                        pgb.SurroundColors = new Color[] { Color.FromArgb(0, 14, 27, 56) };
+                        g.FillPath(pgb, glow);
+                    }
+                }
+
+                // Subtle bottom desktop taskbar hint
+                using (SolidBrush tbBr = new SolidBrush(Color.FromArgb(95, 4, 8, 18)))
+                {
+                    g.FillRectangle(tbBr, 0, r.Height - 14, r.Width, 14);
+                }
+
+                string tzId = GetActiveTimeZoneId();
+                DateTime now = TrustedClock.GetNow(tzId);
+                string nextAlarm = GetNextAlarmSummaryText(now);
+                bool isRinging = _lastStatus != null && _lastStatus.ActiveRing != null;
+                string ringLabel = isRinging ? _lastStatus.ActiveRing.Label : "";
+
+                WeatherSnapshot previewWeather = (_latestWeather != null && _latestWeather.HasData)
+                    ? _latestWeather
+                    : new WeatherSnapshot { HasData = true, TemperatureC = 23.0, WeatherCode = 95, IsDay = true, ConditionText = "Thunderstorm" };
+
+                DesktopWidgetConfig previewCfg = _widgetConfig != null ? _widgetConfig.Clone() : new DesktopWidgetConfig();
+                previewCfg.Sanitize();
+
+                float previewScale = previewCfg.ShowSeconds ? 0.56f : 0.64f;
+                using (Bitmap clockBmp = DesktopClockRenderer.RenderWidgetBitmap(
+                    previewCfg,
+                    now,
+                    previewWeather,
+                    nextAlarm,
+                    isRinging,
+                    ringLabel,
+                    false,
+                    false,
+                    previewScale))
+                {
+                    float fitScale = Math.Min(1f, Math.Min((r.Width - 20f) / clockBmp.Width, (r.Height - 24f) / clockBmp.Height));
+                    int drawW = Math.Max(1, (int)Math.Round(clockBmp.Width * fitScale));
+                    int drawH = Math.Max(1, (int)Math.Round(clockBmp.Height * fitScale));
+                    int drawX = (r.Width - drawW) / 2;
+                    int drawY = Math.Max(4, (r.Height - 14 - drawH) / 2);
+
+                    using (System.Drawing.Imaging.ImageAttributes ia = new System.Drawing.Imaging.ImageAttributes())
+                    {
+                        float alpha = Math.Max(0.4f, Math.Min(1f, previewCfg.OpacityPercent / 100f));
+                        System.Drawing.Imaging.ColorMatrix cm = new System.Drawing.Imaging.ColorMatrix();
+                        cm.Matrix33 = previewCfg.Enabled ? alpha : alpha * 0.42f;
+                        ia.SetColorMatrix(cm);
+                        g.DrawImage(clockBmp, new Rectangle(drawX, drawY, drawW, drawH), 0, 0, clockBmp.Width, clockBmp.Height, GraphicsUnit.Pixel, ia);
+                    }
+                }
+
+                g.Clip = oldClip;
+                using (Pen borderPen = new Pen(UiTheme.BorderSubtle, 1f))
+                {
+                    g.DrawPath(borderPen, clipPath);
+                }
+            }
+        }
+
+        private void SyncWidgetControlsFromConfig()
+        {
+            if (_widgetConfig == null || _swWidgetEnabled == null) return;
+            _suppressEvents = true;
+            try
+            {
+                _swWidgetEnabled.SetCheckedSilent(_widgetConfig.Enabled);
+                _cmbWidgetStyle.SelectedItem = _widgetConfig.Style;
+                _cmbWidgetFont.SelectedItem = _widgetConfig.FontStyle;
+                _cmbWidgetColor.SelectedItem = _widgetConfig.ColorMode;
+                _trkWidgetScale.Value = _widgetConfig.ScalePercent;
+                _lblWidgetScaleVal.Text = _widgetConfig.ScalePercent + "%";
+                _trkWidgetOpacity.Value = _widgetConfig.OpacityPercent;
+                _lblWidgetOpacityVal.Text = _widgetConfig.OpacityPercent + "%";
+
+                _chkWidget24h.SetCheckedSilent(_widgetConfig.Use24Hour);
+                _chkWidgetSeconds.SetCheckedSilent(_widgetConfig.ShowSeconds);
+                _chkWidgetDate.SetCheckedSilent(_widgetConfig.ShowDate);
+                _chkWidgetWeather.SetCheckedSilent(_widgetConfig.ShowWeather);
+                _cmbWidgetTempUnit.SelectedIndex = string.Equals(_widgetConfig.TempUnit, "F", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+                _txtWidgetCity.Text = _widgetConfig.WeatherCity ?? "";
+                _chkWidgetNextAlarm.SetCheckedSilent(_widgetConfig.ShowNextAlarm);
+                _chkWidgetTopMost.SetCheckedSilent(_widgetConfig.AlwaysOnTop);
+                _chkWidgetLock.SetCheckedSilent(_widgetConfig.Locked);
+                _chkWidgetClickThrough.SetCheckedSilent(_widgetConfig.ClickThroughWhenLocked);
+                _chkWidgetClickThrough.Enabled = _widgetConfig.Locked;
+
+                UpdateWidgetStatusLabels();
+            }
+            finally
+            {
+                _suppressEvents = false;
+            }
+        }
+
+        private void UpdateWidgetStatusLabels()
+        {
+            if (_lblWidgetStatus != null && _widgetConfig != null)
+            {
+                if (!_widgetConfig.Enabled)
+                {
+                    _lblWidgetStatus.Text = "Hidden  \u00B7  Toggle the switch to pin the clock on your desktop";
+                    _lblWidgetStatus.ForeColor = UiTheme.TextMuted;
+                }
+                else if (_widgetConfig.Locked)
+                {
+                    _lblWidgetStatus.Text = _widgetConfig.ClickThroughWhenLocked
+                        ? "Active & Locked (Click-through)  \u00B7  Manage from tray or here"
+                        : "Active & Locked  \u00B7  Right-click widget or unlock here to move";
+                    _lblWidgetStatus.ForeColor = UiTheme.SuccessGreen;
+                }
+                else
+                {
+                    _lblWidgetStatus.Text = "Active on desktop  \u00B7  Drag anywhere, right-click for quick menu";
+                    _lblWidgetStatus.ForeColor = UiTheme.SuccessGreen;
+                }
+            }
+
+            if (_lblWidgetWeatherStatus != null && _widgetConfig != null)
+            {
+                if (!_widgetConfig.ShowWeather)
+                {
+                    _lblWidgetWeatherStatus.Text = "Weather sub-line disabled";
+                    _lblWidgetWeatherStatus.ForeColor = UiTheme.TextMuted;
+                }
+                else if (_latestWeather != null && _latestWeather.HasData)
+                {
+                    string cityLabel = string.IsNullOrEmpty(_latestWeather.CityName) ? "Local Area" : _latestWeather.CityName;
+                    _lblWidgetWeatherStatus.Text = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "Weather: {0}  \u00B7  {1} ({2})",
+                        _latestWeather.FormatTemperature(_widgetConfig.TempUnit),
+                        _latestWeather.ConditionText,
+                        cityLabel);
+                    _lblWidgetWeatherStatus.ForeColor = UiTheme.TextSecondary;
+                }
+                else if (_latestWeather != null && !string.IsNullOrEmpty(_latestWeather.Error))
+                {
+                    _lblWidgetWeatherStatus.Text = "Weather offline: " + _latestWeather.Error;
+                    _lblWidgetWeatherStatus.ForeColor = UiTheme.WarnAmber;
+                }
+                else
+                {
+                    _lblWidgetWeatherStatus.Text = "Weather: Fetching live conditions...";
+                    _lblWidgetWeatherStatus.ForeColor = UiTheme.TextMuted;
+                }
+            }
+        }
+
+        private void ApplyWidgetState(bool saveToService)
+        {
+            if (_widgetConfig == null) return;
+            _widgetConfig.Sanitize();
+
+            if (_widgetConfig.Enabled)
+            {
+                if (_desktopWidget == null || _desktopWidget.IsDisposed)
+                {
+                    _desktopWidget = new DesktopClockWidgetForm(_widgetConfig);
+                    _desktopWidget.ConfigChanged += delegate(DesktopWidgetConfig updated)
+                    {
+                        if (IsDisposed) return;
+                        BeginInvoke((Action)delegate
+                        {
+                            _widgetConfig = updated.Clone();
+                            SyncWidgetControlsFromConfig();
+                            ApplyWidgetState(true);
+                        });
+                    };
+                    _desktopWidget.RequestOpenApp += delegate
+                    {
+                        if (!IsDisposed) BeginInvoke((Action)delegate { ShowAndFocus(); });
+                    };
+                    _desktopWidget.RequestOpenSettings += delegate
+                    {
+                        if (!IsDisposed) BeginInvoke((Action)delegate { ShowAndFocus(); SwitchPage(PageWidget); });
+                    };
+                    _desktopWidget.RequestOpenChallenge += delegate
+                    {
+                        if (!IsDisposed) BeginInvoke((Action)delegate { OpenOrFocusChallenge(); });
+                    };
+                    _desktopWidget.RequestRefreshWeather += delegate
+                    {
+                        if (!IsDisposed) BeginInvoke((Action)delegate { TriggerWeatherRefresh(true); });
+                    };
+                }
+
+                _desktopWidget.ApplyConfig(_widgetConfig);
+                if (!_desktopWidget.Visible)
+                {
+                    _desktopWidget.Show();
+                    _desktopWidget.EnsureDesktopZOrder();
+                }
+            }
+            else
+            {
+                if (_desktopWidget != null && !_desktopWidget.IsDisposed && _desktopWidget.Visible)
+                {
+                    _desktopWidget.Hide();
+                }
+            }
+
+            UpdateWidgetStatusLabels();
+            PushLiveStateToWidget();
+            if (_widgetPreviewPanel != null)
+            {
+                _widgetPreviewPanel.Invalidate();
+            }
+            if (saveToService)
+            {
+                SaveWidgetConfig(_widgetConfig);
+            }
+        }
+
+        private void MutateWidgetConfig(Action<DesktopWidgetConfig> mutator, bool forceWeatherIfEnabled)
+        {
+            if (_widgetConfig == null) _widgetConfig = new DesktopWidgetConfig();
+            DesktopWidgetConfig next = _widgetConfig.Clone();
+            mutator(next);
+            next.Sanitize();
+            _widgetConfig = next;
+            SyncWidgetControlsFromConfig();
+            ApplyWidgetState(true);
+
+            if (forceWeatherIfEnabled && _widgetConfig.Enabled && _widgetConfig.ShowWeather && (_latestWeather == null || !_latestWeather.HasData))
+            {
+                TriggerWeatherRefresh(false);
+            }
+        }
+
+        private void SaveWidgetConfig(DesktopWidgetConfig wcfg)
+        {
+            if (wcfg == null) return;
+            wcfg.Sanitize();
+            _lastWidgetConfigSig = JsonHelper.Serialize(wcfg);
+
+            ServiceStatusResponse resp = IpcProtocol.SendRequest(new IpcRequest
+            {
+                Command = "SET_WIDGET_CONFIG",
+                Widget = wcfg
+            }, 1200);
+
+            if (resp == null || !resp.Success)
+            {
+                try
+                {
+                    AlarmConfig cfg = _offlineStore.LoadConfig();
+                    cfg.Widget = wcfg.Clone();
+                    _offlineStore.SaveConfig(cfg);
+                }
+                catch { }
+            }
+        }
+
+        private void ToggleWidgetEnabledFromExternal()
+        {
+            MutateWidgetConfig(delegate(DesktopWidgetConfig c) { c.Enabled = !c.Enabled; }, true);
+        }
+
+        private void ToggleWidgetLockedFromExternal()
+        {
+            MutateWidgetConfig(delegate(DesktopWidgetConfig c) { c.Locked = !c.Locked; }, false);
+        }
+
+        private void CenterWidgetOnDesktop()
+        {
+            if (_widgetConfig == null) _widgetConfig = new DesktopWidgetConfig();
+            if (!_widgetConfig.Enabled)
+            {
+                _widgetConfig.Enabled = true;
+            }
+            _widgetConfig.HasCustomPosition = false;
+            SyncWidgetControlsFromConfig();
+            ApplyWidgetState(false);
+            if (_desktopWidget != null && !_desktopWidget.IsDisposed)
+            {
+                _desktopWidget.CenterOnDesktop(true);
+            }
+            else
+            {
+                SaveWidgetConfig(_widgetConfig);
+            }
+        }
+
+        private void ApplyWidgetCityOverride()
+        {
+            if (_txtWidgetCity == null) return;
+            string city = (_txtWidgetCity.Text ?? "").Trim();
+            MutateWidgetConfig(delegate(DesktopWidgetConfig c)
+            {
+                c.WeatherCity = city;
+                c.WeatherLat = 0.0;
+                c.WeatherLon = 0.0;
+                c.WeatherResolvedCity = "";
+            }, false);
+            TriggerWeatherRefresh(true);
+        }
+
+        private void TriggerWeatherRefresh(bool forceGeolocate)
+        {
+            if (_widgetConfig == null) return;
+            if (Interlocked.CompareExchange(ref _weatherFetchInProgress, 1, 0) != 0)
+            {
+                return;
+            }
+
+            string cityOverride = _widgetConfig.WeatherCity;
+            double cachedLat = _widgetConfig.WeatherLat;
+            double cachedLon = _widgetConfig.WeatherLon;
+            string cachedCity = _widgetConfig.WeatherResolvedCity;
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                WeatherSnapshot snap = null;
+                try
+                {
+                    snap = WeatherService.FetchCurrentWeather(cityOverride, cachedLat, cachedLon, cachedCity, forceGeolocate);
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _weatherFetchInProgress, 0);
+                }
+
+                try
+                {
+                    if (!IsDisposed && IsHandleCreated)
+                    {
+                        BeginInvoke((Action)delegate
+                        {
+                            _latestWeather = snap;
+                            if (snap != null && snap.HasData && _widgetConfig != null)
+                            {
+                                bool geoUpdated = Math.Abs(snap.Latitude - _widgetConfig.WeatherLat) > 0.001 ||
+                                                  Math.Abs(snap.Longitude - _widgetConfig.WeatherLon) > 0.001 ||
+                                                  !string.Equals(snap.CityName ?? "", _widgetConfig.WeatherResolvedCity ?? "", StringComparison.Ordinal);
+                                if (geoUpdated)
+                                {
+                                    _widgetConfig.WeatherLat = snap.Latitude;
+                                    _widgetConfig.WeatherLon = snap.Longitude;
+                                    _widgetConfig.WeatherResolvedCity = snap.CityName ?? "";
+                                    SaveWidgetConfig(_widgetConfig);
+                                }
+                            }
+                            UpdateWidgetStatusLabels();
+                            PushLiveStateToWidget();
+                            if (_widgetPreviewPanel != null) _widgetPreviewPanel.Invalidate();
+                        });
+                    }
+                }
+                catch { }
+            });
+        }
+
+        private string GetNextAlarmSummaryText(DateTime now)
+        {
+            AlarmConfig cfg = (_lastStatus != null && _lastStatus.Config != null) ? _lastStatus.Config : null;
+            if (cfg == null || cfg.Alarms == null) return "";
+
+            DateTime? earliest = null;
+            AlarmItem earliestAlarm = null;
+            for (int i = 0; i < cfg.Alarms.Count; i++)
+            {
+                DateTime? cand = cfg.Alarms[i].GetNextScheduledTime(now);
+                if (cand.HasValue && (!earliest.HasValue || cand.Value < earliest.Value))
+                {
+                    earliest = cand;
+                    earliestAlarm = cfg.Alarms[i];
+                }
+            }
+
+            if (earliest.HasValue && earliestAlarm != null)
+            {
+                string label = string.IsNullOrEmpty(earliestAlarm.Label) ? "Alarm" : earliestAlarm.Label;
+                if (label.Length > 24) label = label.Substring(0, 24) + "...";
+                return string.Format(CultureInfo.InvariantCulture, "{0:00}:{1:00}  \u00B7  {2}",
+                    earliestAlarm.Hour, earliestAlarm.Minute, label);
+            }
+            return "";
+        }
+
+        private void PushLiveStateToWidget()
+        {
+            string tzId = GetActiveTimeZoneId();
+            DateTime now = TrustedClock.GetNow(tzId);
+            string nextAlarm = GetNextAlarmSummaryText(now);
+            bool isRinging = _lastStatus != null && _lastStatus.ActiveRing != null;
+            string ringLabel = isRinging ? _lastStatus.ActiveRing.Label : "";
+
+            if (_desktopWidget != null && !_desktopWidget.IsDisposed && _desktopWidget.Visible)
+            {
+                _desktopWidget.UpdateLiveData(now, _latestWeather, nextAlarm, isRinging, ringLabel);
+            }
+            if (_pages != null && _pages.Length > PageWidget && _pages[PageWidget].Visible && _widgetPreviewPanel != null)
+            {
+                _widgetPreviewPanel.Invalidate();
+            }
         }
     }
 }

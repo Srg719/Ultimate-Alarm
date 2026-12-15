@@ -1,6 +1,7 @@
 using System;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -23,6 +24,9 @@ namespace UltimateAlarm.Core
         private const string BiosRegPath = @"HARDWARE\DESCRIPTION\System\BIOS";
 
         public const string PinConfiguredSentinel = "__CONFIGURED__";
+        private const string PinV2Prefix = "v2$";
+        private const int PinV2Iterations = 150000;
+        private static readonly byte[] ConfigSealEntropy = Encoding.UTF8.GetBytes("UltimateAlarm-ConfigSeal-v2");
 
         /// <summary>
         /// Resolves built-in Windows tools exclusively from %SystemRoot%\System32 (or %SystemRoot% for explorer.exe)
@@ -100,7 +104,7 @@ namespace UltimateAlarm.Core
         /// Creates a random temporary XML file inside an Admin/SYSTEM-only directory so elevated schtasks.exe
         /// never reads XML from a user-writable folder (prevents CWE-377/CWE-367 TOCTOU privilege escalation).
         /// </summary>
-        public static string WriteSecureTempXml(string prefix, string xmlContent)
+        public static string GetSecureTempDir()
         {
             string baseDir = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
@@ -121,10 +125,33 @@ namespace UltimateAlarm.Core
                 di.SetAccessControl(ds);
             }
             catch { }
+            return baseDir;
+        }
 
+        public static string WriteSecureTempXml(string prefix, string xmlContent)
+        {
+            string baseDir = GetSecureTempDir();
             string path = Path.Combine(baseDir, prefix + "_" + Guid.NewGuid().ToString("N") + ".xml");
             File.WriteAllText(path, xmlContent, Encoding.Unicode);
             return path;
+        }
+
+        public static bool IsSafeNonReparseBinary(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return false;
+            try
+            {
+                string full = Path.GetFullPath(path);
+                if (!Path.IsPathRooted(full) || full.Length < 4 || full[1] != ':') return false;
+                if (!File.Exists(full)) return false;
+                FileAttributes attrs = File.GetAttributes(full);
+                if ((attrs & FileAttributes.ReparsePoint) != 0) return false;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         public static string GetMainAppExePath()
@@ -314,19 +341,81 @@ namespace UltimateAlarm.Core
             }
         }
 
+        public static bool FixedTimeEquals(byte[] a, byte[] b)
+        {
+            if (a == null || b == null) return false;
+            int diff = a.Length ^ b.Length;
+            int minLen = Math.Min(a.Length, b.Length);
+            for (int i = 0; i < minLen; i++)
+            {
+                diff |= a[i] ^ b[i];
+            }
+            return diff == 0;
+        }
+
+        public static bool FixedTimeEqualsString(string a, string b, bool ignoreCase)
+        {
+            string sa = (a ?? "").Trim();
+            string sb = (b ?? "").Trim();
+            if (ignoreCase)
+            {
+                sa = sa.ToUpperInvariant();
+                sb = sb.ToUpperInvariant();
+            }
+            byte[] ba = Encoding.UTF8.GetBytes(sa);
+            byte[] bb = Encoding.UTF8.GetBytes(sb);
+            return FixedTimeEquals(ba, bb);
+        }
+
+        private static byte[] Pbkdf2Sha256(byte[] password, byte[] salt, int iterations, int dkLen)
+        {
+            byte[] result = new byte[dkLen];
+            using (HMACSHA256 hmac = new HMACSHA256(password))
+            {
+                int hashLen = 32;
+                int blocks = (dkLen + hashLen - 1) / hashLen;
+                byte[] blockInput = new byte[salt.Length + 4];
+                Buffer.BlockCopy(salt, 0, blockInput, 0, salt.Length);
+
+                int offset = 0;
+                for (int block = 1; block <= blocks; block++)
+                {
+                    blockInput[salt.Length] = (byte)((block >> 24) & 0xFF);
+                    blockInput[salt.Length + 1] = (byte)((block >> 16) & 0xFF);
+                    blockInput[salt.Length + 2] = (byte)((block >> 8) & 0xFF);
+                    blockInput[salt.Length + 3] = (byte)(block & 0xFF);
+
+                    byte[] u = hmac.ComputeHash(blockInput);
+                    byte[] t = (byte[])u.Clone();
+
+                    for (int iter = 2; iter <= iterations; iter++)
+                    {
+                        u = hmac.ComputeHash(u);
+                        for (int k = 0; k < t.Length; k++)
+                        {
+                            t[k] ^= u[k];
+                        }
+                    }
+
+                    int take = Math.Min(hashLen, dkLen - offset);
+                    Buffer.BlockCopy(t, 0, result, offset, take);
+                    offset += take;
+                }
+            }
+            return result;
+        }
+
         public static void CreatePinHash(string pin, out string hashBase64, out string saltBase64)
         {
-            byte[] salt = new byte[16];
+            byte[] salt = new byte[32];
             using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider())
             {
                 rng.GetBytes(salt);
             }
-            using (Rfc2898DeriveBytes pbkdf2 = new Rfc2898DeriveBytes(pin ?? "", salt, 100000))
-            {
-                byte[] hash = pbkdf2.GetBytes(32);
-                saltBase64 = Convert.ToBase64String(salt);
-                hashBase64 = Convert.ToBase64String(hash);
-            }
+            byte[] pwd = Encoding.UTF8.GetBytes(pin ?? "");
+            byte[] hash = Pbkdf2Sha256(pwd, salt, PinV2Iterations, 32);
+            saltBase64 = Convert.ToBase64String(salt);
+            hashBase64 = PinV2Prefix + Convert.ToBase64String(hash);
         }
 
         public static bool VerifyPin(string candidatePin, string hashBase64, string saltBase64)
@@ -338,25 +427,338 @@ namespace UltimateAlarm.Core
             }
             try
             {
-                byte[] expected = Convert.FromBase64String(hashBase64);
                 byte[] salt = Convert.FromBase64String(saltBase64);
-                if (expected.Length != 32 || salt.Length < 16)
+                if (salt.Length < 16)
                 {
                     return false;
                 }
+
+                if (hashBase64.StartsWith(PinV2Prefix, StringComparison.Ordinal))
+                {
+                    byte[] expectedV2 = Convert.FromBase64String(hashBase64.Substring(PinV2Prefix.Length));
+                    if (expectedV2.Length != 32) return false;
+                    byte[] pwd = Encoding.UTF8.GetBytes(candidatePin ?? "");
+                    byte[] actualV2 = Pbkdf2Sha256(pwd, salt, PinV2Iterations, 32);
+                    return FixedTimeEquals(actualV2, expectedV2);
+                }
+
+                byte[] expectedV1 = Convert.FromBase64String(hashBase64);
+                if (expectedV1.Length != 32) return false;
                 using (Rfc2898DeriveBytes pbkdf2 = new Rfc2898DeriveBytes(candidatePin ?? "", salt, 100000))
                 {
-                    byte[] actual = pbkdf2.GetBytes(expected.Length);
-                    int diff = actual.Length ^ expected.Length;
-                    for (int i = 0; i < actual.Length && i < expected.Length; i++)
-                    {
-                        diff |= actual[i] ^ expected[i];
-                    }
-                    return diff == 0;
+                    byte[] actualV1 = pbkdf2.GetBytes(expectedV1.Length);
+                    return FixedTimeEquals(actualV1, expectedV1);
                 }
             }
             catch
             {
+                return false;
+            }
+        }
+
+        private static int NextSecureInt(int minInclusive, int maxExclusive)
+        {
+            int range = maxExclusive - minInclusive;
+            if (range <= 1) return minInclusive;
+            byte[] buf = new byte[4];
+            using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider())
+            {
+                rng.GetBytes(buf);
+            }
+            uint val = BitConverter.ToUInt32(buf, 0);
+            return minInclusive + (int)(val % (uint)range);
+        }
+
+        public static void GenerateServerChallenge(string challengeType, AlarmConfig cfg, out string prompt, out string expectedAnswer, out bool requiresPin)
+        {
+            requiresPin = false;
+            if (string.Equals(challengeType, "Pin", StringComparison.OrdinalIgnoreCase) &&
+                cfg != null && !string.IsNullOrEmpty(cfg.DismissPinHash))
+            {
+                requiresPin = true;
+                prompt = "Enter your configured Dismiss PIN:";
+                expectedAnswer = "";
+                return;
+            }
+            if (string.Equals(challengeType, "None", StringComparison.OrdinalIgnoreCase))
+            {
+                prompt = "Click Dismiss Alarm to stop the siren.";
+                expectedAnswer = "";
+                return;
+            }
+            if (string.Equals(challengeType, "TypeCode", StringComparison.OrdinalIgnoreCase))
+            {
+                const string chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+                char[] buf = new char[6];
+                for (int i = 0; i < buf.Length; i++) buf[i] = chars[NextSecureInt(0, chars.Length)];
+                string code = new string(buf);
+                prompt = "Type this code to dismiss:   " + code;
+                expectedAnswer = code;
+                return;
+            }
+
+            int a = NextSecureInt(14, 49);
+            int b = NextSecureInt(12, 39);
+            int c = NextSecureInt(3, 9);
+            int ans = a + (b * c);
+            prompt = string.Format(CultureInfo.InvariantCulture, "Solve to dismiss:   {0} + {1} x {2} = ?", a, b, c);
+            expectedAnswer = ans.ToString(CultureInfo.InvariantCulture);
+        }
+
+        private static byte[] GetOrCreateConfigSealKey(bool createIfMissing)
+        {
+            try
+            {
+                string dir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                    "UltimateAlarm",
+                    "secure_tmp");
+                string keyPath = Path.Combine(dir, "config_seal.dpapi");
+
+                if (File.Exists(keyPath))
+                {
+                    byte[] enc = File.ReadAllBytes(keyPath);
+                    return ProtectedData.Unprotect(enc, ConfigSealEntropy, DataProtectionScope.LocalMachine);
+                }
+
+                if (!createIfMissing) return null;
+
+                GetSecureTempDir();
+                byte[] raw = new byte[32];
+                using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider())
+                {
+                    rng.GetBytes(raw);
+                }
+                byte[] protectedBytes = ProtectedData.Protect(raw, ConfigSealEntropy, DataProtectionScope.LocalMachine);
+                File.WriteAllBytes(keyPath, protectedBytes);
+                return raw;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public static bool TrySealConfigFile(string configPath)
+        {
+            if (string.IsNullOrEmpty(configPath) || !File.Exists(configPath)) return false;
+            try
+            {
+                byte[] key = GetOrCreateConfigSealKey(true);
+                if (key == null) return false;
+
+                byte[] payload = File.ReadAllBytes(configPath);
+                string hex;
+                using (HMACSHA256 hmac = new HMACSHA256(key))
+                {
+                    byte[] tag = hmac.ComputeHash(payload);
+                    hex = BitConverter.ToString(tag).Replace("-", "").ToLowerInvariant();
+                }
+
+                string hmacPath = AppPaths.ConfigHmacPath;
+                string tmp = hmacPath + ".tmp." + Guid.NewGuid().ToString("N");
+                File.WriteAllText(tmp, hex, Encoding.ASCII);
+                if (File.Exists(hmacPath))
+                {
+                    File.Copy(tmp, hmacPath, true);
+                    File.Delete(tmp);
+                }
+                else
+                {
+                    File.Move(tmp, hmacPath);
+                }
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool VerifyConfigSeal(string configPath, out string detail)
+        {
+            if (string.IsNullOrEmpty(configPath) || !File.Exists(configPath))
+            {
+                detail = "No alarms.json file yet";
+                return true;
+            }
+            if (!File.Exists(AppPaths.ConfigHmacPath))
+            {
+                detail = "Not sealed yet (click Harden Security)";
+                return false;
+            }
+            try
+            {
+                byte[] key = GetOrCreateConfigSealKey(false);
+                if (key == null)
+                {
+                    detail = "Sealed (cryptographic verification requires SYSTEM/Admin)";
+                    return false;
+                }
+                string expected = File.ReadAllText(AppPaths.ConfigHmacPath, Encoding.ASCII).Trim();
+                byte[] payload = File.ReadAllBytes(configPath);
+                string actual;
+                using (HMACSHA256 hmac = new HMACSHA256(key))
+                {
+                    byte[] tag = hmac.ComputeHash(payload);
+                    actual = BitConverter.ToString(tag).Replace("-", "").ToLowerInvariant();
+                }
+                if (FixedTimeEqualsString(actual, expected, true))
+                {
+                    detail = "HMAC-SHA256 DPAPI Seal Verified";
+                    return true;
+                }
+                detail = "HMAC MISMATCH (alarms.json was modified outside UltimateAlarmService!)";
+                return false;
+            }
+            catch (Exception ex)
+            {
+                detail = "Seal check error: " + ex.Message;
+                return false;
+            }
+        }
+
+        private static bool IsElevatedIdentity(IdentityReference ir)
+        {
+            try
+            {
+                SecurityIdentifier sid = ir as SecurityIdentifier;
+                if (sid == null) sid = (SecurityIdentifier)ir.Translate(typeof(SecurityIdentifier));
+                return sid.IsWellKnown(WellKnownSidType.LocalSystemSid) ||
+                       sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool HasUntrustedWriteAce(AuthorizationRuleCollection rules)
+        {
+            const FileSystemRights writeMask =
+                FileSystemRights.WriteData |
+                FileSystemRights.AppendData |
+                FileSystemRights.WriteExtendedAttributes |
+                FileSystemRights.WriteAttributes |
+                FileSystemRights.Delete |
+                FileSystemRights.DeleteSubdirectoriesAndFiles |
+                FileSystemRights.ChangePermissions |
+                FileSystemRights.TakeOwnership;
+
+            for (int i = 0; i < rules.Count; i++)
+            {
+                FileSystemAccessRule rule = rules[i] as FileSystemAccessRule;
+                if (rule == null || rule.AccessControlType != AccessControlType.Allow) continue;
+                if (IsElevatedIdentity(rule.IdentityReference)) continue;
+                if ((rule.FileSystemRights & writeMask) != 0)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public static bool IsServiceBinaryAclHardened()
+        {
+            string exePath = GetMainAppExePath();
+            if (!IsSafeNonReparseBinary(exePath)) return false;
+            try
+            {
+                FileSecurity fs = File.GetAccessControl(exePath, AccessControlSections.Access);
+                AuthorizationRuleCollection rules = fs.GetAccessRules(true, true, typeof(SecurityIdentifier));
+                return !HasUntrustedWriteAce(rules);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool IsDataFolderAclHardened()
+        {
+            if (!Directory.Exists(AppPaths.DataDir)) return false;
+            try
+            {
+                DirectoryInfo di = new DirectoryInfo(AppPaths.DataDir);
+                DirectorySecurity ds = di.GetAccessControl(AccessControlSections.Access);
+                AuthorizationRuleCollection rules = ds.GetAccessRules(true, true, typeof(SecurityIdentifier));
+                return !HasUntrustedWriteAce(rules);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool HardenFileSystemAcls(out string log, out string error)
+        {
+            StringBuilder sb = new StringBuilder();
+            error = null;
+            try
+            {
+                AppPaths.EnsureDirectories();
+                SecurityIdentifier sysSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+                SecurityIdentifier adminSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+                SecurityIdentifier usersSid = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
+
+                // 1. Lock registered service executable (skip dev bin\ so local builds remain smooth)
+                string mainExe = GetMainAppExePath();
+                string binExe = Path.Combine(AppPaths.BinDir, "UltimateAlarm.exe");
+                if (File.Exists(mainExe) && !string.Equals(Path.GetFullPath(mainExe), Path.GetFullPath(binExe), StringComparison.OrdinalIgnoreCase))
+                {
+                    FileSecurity fs = new FileSecurity();
+                    fs.SetAccessRuleProtection(true, false);
+                    fs.AddAccessRule(new FileSystemAccessRule(sysSid, FileSystemRights.FullControl, AccessControlType.Allow));
+                    fs.AddAccessRule(new FileSystemAccessRule(adminSid, FileSystemRights.FullControl, AccessControlType.Allow));
+                    fs.AddAccessRule(new FileSystemAccessRule(usersSid, FileSystemRights.ReadAndExecute, AccessControlType.Allow));
+                    File.SetAccessControl(mainExe, fs);
+                    sb.AppendLine("Locked service binary ACL: " + mainExe);
+                }
+
+                // 2. Lock data\ directory (SYSTEM & Admins FullControl; Users ReadAndExecute only)
+                DirectoryInfo dataDi = new DirectoryInfo(AppPaths.DataDir);
+                DirectorySecurity dataDs = new DirectorySecurity();
+                dataDs.SetAccessRuleProtection(true, false);
+                dataDs.AddAccessRule(new FileSystemAccessRule(sysSid, FileSystemRights.FullControl,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+                dataDs.AddAccessRule(new FileSystemAccessRule(adminSid, FileSystemRights.FullControl,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+                dataDs.AddAccessRule(new FileSystemAccessRule(usersSid, FileSystemRights.ReadAndExecute,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+                dataDi.SetAccessControl(dataDs);
+                sb.AppendLine("Locked data\\ directory ACL (SYSTEM/Admins FullControl, Users Read-Only): " + AppPaths.DataDir);
+
+                FileInfo[] dataFiles = dataDi.GetFiles();
+                for (int i = 0; i < dataFiles.Length; i++)
+                {
+                    try
+                    {
+                        FileSecurity fsec = dataFiles[i].GetAccessControl();
+                        fsec.SetAccessRuleProtection(false, false);
+                        dataFiles[i].SetAccessControl(fsec);
+                    }
+                    catch { }
+                }
+
+                // 3. Keep logs\ writable so interactive Tray UI & CLI diagnostics can append logs
+                EnsureWritableDataFolders();
+                sb.AppendLine("Verified logs\\ writable ACL.");
+
+                // 4. Seal alarms.json with DPAPI-protected HMAC-SHA256
+                if (File.Exists(AppPaths.ConfigPath))
+                {
+                    bool sealedOk = TrySealConfigFile(AppPaths.ConfigPath);
+                    sb.AppendLine("Config DPAPI HMAC-SHA256 seal: " + (sealedOk ? "Verified & Updated" : "Skipped"));
+                }
+
+                AppLogger.Security("Hardening", "Applied strict binary, data\\ ACLs, and DPAPI config integrity seal.");
+                log = sb.ToString();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                log = sb.ToString();
                 return false;
             }
         }
@@ -455,19 +857,15 @@ namespace UltimateAlarm.Core
                 SecurityIdentifier systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
                 SecurityIdentifier adminSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
 
-                string[] dirs = new string[] { AppPaths.DataDir, AppPaths.LogsDir };
-                for (int i = 0; i < dirs.Length; i++)
-                {
-                    DirectoryInfo di = new DirectoryInfo(dirs[i]);
-                    DirectorySecurity ds = di.GetAccessControl();
-                    ds.AddAccessRule(new FileSystemAccessRule(systemSid, FileSystemRights.FullControl,
-                        InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
-                    ds.AddAccessRule(new FileSystemAccessRule(adminSid, FileSystemRights.FullControl,
-                        InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
-                    ds.AddAccessRule(new FileSystemAccessRule(usersSid, FileSystemRights.Modify,
-                        InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
-                    di.SetAccessControl(ds);
-                }
+                DirectoryInfo di = new DirectoryInfo(AppPaths.LogsDir);
+                DirectorySecurity ds = di.GetAccessControl();
+                ds.AddAccessRule(new FileSystemAccessRule(systemSid, FileSystemRights.FullControl,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+                ds.AddAccessRule(new FileSystemAccessRule(adminSid, FileSystemRights.FullControl,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+                ds.AddAccessRule(new FileSystemAccessRule(usersSid, FileSystemRights.Modify,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+                di.SetAccessControl(ds);
             }
             catch (Exception ex)
             {
@@ -499,8 +897,17 @@ namespace UltimateAlarm.Core
                 return false;
             }
 
-            EnsureWritableDataFolders();
-            sb.AppendLine("Data/logs folders verified at " + AppPaths.DataDir);
+            string hardenLog;
+            string hardenErr;
+            if (HardenFileSystemAcls(out hardenLog, out hardenErr))
+            {
+                sb.AppendLine(hardenLog.TrimEnd());
+            }
+            else
+            {
+                EnsureWritableDataFolders();
+                sb.AppendLine("ACL hardening warning: " + hardenErr);
+            }
             RemoveLegacyRunStartupEntries();
 
             bool exists = ServiceExists(PowerWakeManager.ServiceName);

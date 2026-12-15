@@ -468,13 +468,15 @@ namespace UltimateAlarm.Core
                         names.Append(targets[i].FriendlyName);
                     }
                     AppLogger.Info("AudioRouter", "RingAllOutputDevices active: broadcasting simultaneously to " + targets.Count + " output device(s) at " + targetVolumePercent + "% -> [" + names.ToString() + "]");
-                    PlayMultiDeviceSimultaneously(targets, soundPreset, customWav, forceVolume, targetVolumePercent, stopSignal, started, maxSeconds);
+                    PlayMultiDeviceSimultaneously(config, overrideDeviceId, targets, soundPreset, customWav, forceVolume, targetVolumePercent, stopSignal, started, maxSeconds);
                     break;
                 }
             }
         }
 
         private static void PlayMultiDeviceSimultaneously(
+            AlarmConfig config,
+            string overrideDeviceId,
             List<AudioDeviceInfo> targets,
             string soundPreset,
             WavAudioData customWav,
@@ -487,12 +489,19 @@ namespace UltimateAlarm.Core
             using (ManualResetEvent startGate = new ManualResetEvent(false))
             {
                 List<Thread> workers = new List<Thread>(targets.Count);
-                int activeCount = targets.Count;
+                Dictionary<string, bool> activeDeviceIds = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+                object listLock = new object();
+                int activeCount = 0;
 
-                for (int i = 0; i < targets.Count; i++)
+                Action<AudioDeviceInfo, int> spawnDeviceThread = delegate(AudioDeviceInfo dev, int index)
                 {
-                    AudioDeviceInfo dev = targets[i];
-                    int index = i;
+                    lock (listLock)
+                    {
+                        if (activeDeviceIds.ContainsKey(dev.Id)) return;
+                        activeDeviceIds[dev.Id] = true;
+                        Interlocked.Increment(ref activeCount);
+                    }
+
                     Thread t = new Thread(delegate()
                     {
                         NativeMethods.CoInitializeEx(IntPtr.Zero, 0);
@@ -557,12 +566,21 @@ namespace UltimateAlarm.Core
                     t.IsBackground = true;
                     t.SetApartmentState(ApartmentState.MTA);
                     t.Start();
-                    workers.Add(t);
+                    lock (listLock)
+                    {
+                        workers.Add(t);
+                    }
+                };
+
+                for (int i = 0; i < targets.Count; i++)
+                {
+                    spawnDeviceThread(targets[i], i);
                 }
 
                 // Release all output streams together at the exact same moment.
                 startGate.Set();
 
+                int hotplugCounter = 0;
                 while (!stopSignal.WaitOne(100))
                 {
                     if (maxSeconds > 0 && (DateTime.UtcNow - startedUtc).TotalSeconds >= maxSeconds)
@@ -573,11 +591,33 @@ namespace UltimateAlarm.Core
                     {
                         break;
                     }
+
+                    hotplugCounter++;
+                    if (hotplugCounter % 25 == 0 && config != null && config.RingAllOutputDevices)
+                    {
+                        try
+                        {
+                            List<AudioDeviceInfo> latest = SelectTargetDevices(config, overrideDeviceId);
+                            for (int i = 0; i < latest.Count; i++)
+                            {
+                                bool known;
+                                lock (listLock) { known = activeDeviceIds.ContainsKey(latest[i].Id); }
+                                if (!known)
+                                {
+                                    AppLogger.Info("AudioRouter", "Detected newly active output during ring (HDMI/hot-plug wake): " + latest[i].FriendlyName);
+                                    spawnDeviceThread(latest[i], workers.Count);
+                                }
+                            }
+                        }
+                        catch { }
+                    }
                 }
 
-                for (int i = 0; i < workers.Count; i++)
+                List<Thread> toJoin;
+                lock (listLock) { toJoin = new List<Thread>(workers); }
+                for (int i = 0; i < toJoin.Count; i++)
                 {
-                    try { workers[i].Join(1200); } catch { }
+                    try { toJoin[i].Join(1200); } catch { }
                 }
             }
         }

@@ -50,9 +50,13 @@ namespace UltimateAlarm.Cli
                     case "delete":
                         return CmdRemove(args);
                     case "dismiss":
-                        return CmdSimpleIpc("DISMISS", "Alarm dismissed.");
+                        return CmdDismiss(args);
                     case "snooze":
                         return CmdSnooze(args);
+                    case "security-audit":
+                        return CmdSecurityAudit();
+                    case "harden-security":
+                        return CmdHardenSecurity();
                     case "pin-speaker":
                         return CmdPinSpeaker(args);
                     case "ring-all":
@@ -67,6 +71,10 @@ namespace UltimateAlarm.Cli
                         return CmdTime(args);
                     case "test-ring":
                         return CmdTestRing(args);
+                    case "wake-display":
+                        return CmdWakeDisplay(false);
+                    case "test-wake-display":
+                        return CmdWakeDisplay(true);
                     case "ensure-service":
                         return CmdEnsureService();
                     default:
@@ -640,16 +648,50 @@ namespace UltimateAlarm.Cli
             return 0;
         }
 
-        private static int CmdSimpleIpc(string command, string successMsg)
+        private static int CmdDismiss(string[] args)
         {
-            IpcRequest req = new IpcRequest { Command = command };
+            string answer = null;
+            for (int i = 1; i < args.Length; i++)
+            {
+                if ((string.Equals(args[i], "--answer", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(args[i], "--pin", StringComparison.OrdinalIgnoreCase)) && i + 1 < args.Length)
+                {
+                    answer = args[++i];
+                }
+            }
+
+            if (answer == null)
+            {
+                ServiceStatusResponse st = IpcProtocol.SendRequest(new IpcRequest { Command = "GET_STATUS" }, 1200);
+                if (st != null && st.Success && st.ActiveRing != null && !st.ActiveRing.IsTest &&
+                    !string.Equals(st.ActiveRing.ChallengeType, "None", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!string.IsNullOrEmpty(st.ActiveRing.ChallengePrompt))
+                    {
+                        Console.WriteLine(st.ActiveRing.ChallengePrompt);
+                    }
+                    if (st.ActiveRing.RequiresPin)
+                    {
+                        Console.Write("PIN: ");
+                        answer = ReadMaskedInput();
+                        Console.WriteLine();
+                    }
+                    else
+                    {
+                        Console.Write("Answer: ");
+                        answer = Console.ReadLine();
+                    }
+                }
+            }
+
+            IpcRequest req = new IpcRequest { Command = "DISMISS", StringParam = answer ?? "" };
             ServiceStatusResponse resp = IpcProtocol.SendRequest(req, 2000);
             if (resp != null && resp.Success)
             {
-                Console.WriteLine(successMsg);
+                Console.WriteLine("Alarm dismissed.");
                 return 0;
             }
-            Console.Error.WriteLine("Service did not respond: " + (resp != null ? resp.Error : "unknown error"));
+            Console.Error.WriteLine("Dismiss rejected: " + (resp != null ? resp.Error : "Service did not respond."));
             return 1;
         }
 
@@ -1007,6 +1049,82 @@ namespace UltimateAlarm.Cli
             return synced ? 0 : 1;
         }
 
+        private static int CmdWakeDisplay(bool testOffFirst)
+        {
+            if (testOffFirst)
+            {
+                Console.WriteLine("Putting monitor(s) to sleep for 4 seconds...");
+                DisplayWakeManager.PutMonitorsToSleep();
+                Thread.Sleep(4000);
+            }
+            DisplayWakeReport rep = DisplayWakeManager.WakeMonitors(true, true);
+            IpcProtocol.SendRequest(new IpcRequest { Command = "WAKE_DISPLAY", BoolFlag = true }, 1200);
+            Console.WriteLine("Display Wake Report:");
+            Console.WriteLine("  Monitors Detected : " + rep.PhysicalMonitorCount + (string.IsNullOrEmpty(rep.MonitorNamesSummary) ? "" : (" (" + rep.MonitorNamesSummary + ")")));
+            Console.WriteLine("  DDC/CI Responded  : " + rep.DdcMonitorsResponded);
+            Console.WriteLine("  DDC/CI Wake Sent  : " + rep.DdcWakeCommandsSent);
+            Console.WriteLine("  Detected Off      : " + rep.DetectedMonitorOff);
+            Console.WriteLine("  HDMI Re-Signal    : " + rep.TopologyResignalTriggered);
+            return 0;
+        }
+
+        private static int CmdSecurityAudit()
+        {
+            bool fromService;
+            ServiceStatusResponse resp = QueryOrFallback(new IpcRequest { Command = "GET_DIAGNOSTICS" }, out fromService);
+            AlarmConfig cfg = (resp != null && resp.Config != null) ? resp.Config : new AlarmStore().LoadConfig();
+            WakeDiagnostics d = (resp != null && resp.Diagnostics != null) ? resp.Diagnostics : PowerWakeManager.CollectDiagnostics(cfg, null);
+
+            string sealDetail = "";
+            bool sealValid = (resp != null && resp.Diagnostics != null && fromService)
+                ? d.ConfigIntegrityValid
+                : SecurityHelper.VerifyConfigSeal(AppPaths.ConfigPath, out sealDetail);
+            if (fromService)
+            {
+                sealDetail = d.ConfigIntegrityValid ? "HMAC-SHA256 DPAPI Seal Verified (by SYSTEM)" : "Unsealed or Mismatch";
+            }
+
+            bool hasPin = cfg != null && !string.IsNullOrEmpty(cfg.DismissPinHash);
+            Console.WriteLine("=== UltimateAlarm Security Audit ===");
+            Console.WriteLine("  Service IPC            : " + (fromService ? "ONLINE (LocalSystem=" + d.RunningAsLocalSystem + ")" : "OFFLINE"));
+            Console.WriteLine("  Service Binary ACL     : " + (d.ServiceBinaryHardened ? "HARDENED (SYSTEM/Admins only)" : "WARN - Writable by non-admin"));
+            Console.WriteLine("  Data Folder ACL        : " + (d.DataFolderHardened ? "HARDENED (Read-only for Users)" : "WARN - Writable by non-admin"));
+            Console.WriteLine("  Config DPAPI HMAC Seal : " + (sealValid ? "VERIFIED (" + sealDetail + ")" : "WARN - " + sealDetail));
+            Console.WriteLine("  Server Challenge Gate  : " + (d.ServerChallengeEnforced ? "ENFORCED (Anti-tamper active)" : "DISABLED"));
+            Console.WriteLine("  Dismiss PIN            : " + (hasPin ? "Configured (PBKDF2)" : "Not configured"));
+            Console.WriteLine("  Boot Auth Mode         : " + (cfg != null ? cfg.AuthMode : "LocalSystem") + " (AutoLock=" + (cfg != null && cfg.AutoLockOnBoot) + ")");
+
+            bool allHardened = d.ServiceBinaryHardened && d.DataFolderHardened && sealValid && d.ServerChallengeEnforced;
+            Console.WriteLine();
+            Console.WriteLine("Overall Posture: " + (allHardened ? "HARDENED [PASS]" : "PARTIAL [Run 'ua harden-security' as Administrator]"));
+            return 0;
+        }
+
+        private static int CmdHardenSecurity()
+        {
+            ServiceStatusResponse resp = IpcProtocol.SendRequest(new IpcRequest { Command = "HARDEN_SECURITY" }, 3000);
+            if (resp != null && resp.Success)
+            {
+                Console.WriteLine("Security hardening applied via UltimateAlarmService:");
+                if (!string.IsNullOrEmpty(resp.Error)) Console.WriteLine(resp.Error);
+                return 0;
+            }
+            if (SecurityHelper.IsAdministrator())
+            {
+                string log, err;
+                if (SecurityHelper.HardenFileSystemAcls(out log, out err))
+                {
+                    Console.WriteLine("Security hardening applied directly:");
+                    Console.WriteLine(log);
+                    return 0;
+                }
+                Console.Error.WriteLine("Hardening failed: " + err);
+                return 1;
+            }
+            Console.Error.WriteLine("Administrator privilege is required. Right-click terminal -> Run as Administrator, then run 'ua harden-security'.");
+            return 1;
+        }
+
         private static string ReadMaskedInput()
         {
             StringBuilder sb = new StringBuilder();
@@ -1053,7 +1171,12 @@ namespace UltimateAlarm.Cli
             Console.WriteLine("  ua volume <30-100>                         Set default volume (min 30%)");
             Console.WriteLine("  ua ring-all <on|off> [--include-headphones] Ring all outputs simultaneously");
             Console.WriteLine("  ua test-ring [seconds] [preset] [--volume 30-100] [--direct]");
-            Console.WriteLine("  ua dismiss | snooze [minutes]");
+            Console.WriteLine("  ua dismiss [--answer <val>|--pin <pin>]   Solve active challenge & dismiss");
+            Console.WriteLine("  ua snooze [minutes]                        Snooze active alarm");
+            Console.WriteLine("  ua security-audit                          Audit ACLs, DPAPI config seal & PIN");
+            Console.WriteLine("  ua harden-security                         Lock service binary, data\\ ACLs & seal");
+            Console.WriteLine("  ua wake-display                            Wake sleeping HDMI/DP/VGA monitors");
+            Console.WriteLine("  ua test-wake-display                       Sleep display 4s then auto-wake");
             Console.WriteLine("  ua ensure-service");
         }
     }

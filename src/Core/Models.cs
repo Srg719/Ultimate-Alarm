@@ -385,6 +385,15 @@ namespace UltimateAlarm.Core
         public bool RequireInternetTime { get; set; }
 
         [DataMember]
+        public bool AutoWakeHdmiMonitor { get; set; }
+
+        [DataMember]
+        public bool PreWakeHdmiMonitor { get; set; }
+
+        [DataMember]
+        public DesktopWidgetConfig Widget { get; set; }
+
+        [DataMember]
         public List<AlarmItem> Alarms { get; set; }
 
         public AlarmConfig()
@@ -418,7 +427,202 @@ namespace UltimateAlarm.Core
             TimeVerifiedByUser = false;
             LastUserVerifiedUtcIso = "";
             RequireInternetTime = true;
+            AutoWakeHdmiMonitor = true;
+            PreWakeHdmiMonitor = true;
+            Widget = new DesktopWidgetConfig();
             Alarms = new List<AlarmItem>();
+        }
+
+        public DesktopWidgetConfig GetWidgetConfig()
+        {
+            if (Widget == null)
+            {
+                Widget = new DesktopWidgetConfig();
+            }
+            Widget.Sanitize();
+            return Widget;
+        }
+    }
+
+    [DataContract]
+    public class DesktopWidgetConfig
+    {
+        [DataMember]
+        public bool Enabled { get; set; }
+
+        /// <summary>
+        /// "Minimal", "Frosted", or "Glow"
+        /// </summary>
+        [DataMember]
+        public string Style { get; set; }
+
+        /// <summary>
+        /// "Light", "Clean", "Geometric", or "Mono"
+        /// </summary>
+        [DataMember]
+        public string FontStyle { get; set; }
+
+        /// <summary>
+        /// "White", "Warm", "Ice", or "Accent"
+        /// </summary>
+        [DataMember]
+        public string ColorMode { get; set; }
+
+        [DataMember]
+        public int ScalePercent { get; set; }
+
+        [DataMember]
+        public int OpacityPercent { get; set; }
+
+        [DataMember]
+        public bool Use24Hour { get; set; }
+
+        [DataMember]
+        public bool ShowSeconds { get; set; }
+
+        [DataMember]
+        public bool ShowDate { get; set; }
+
+        [DataMember]
+        public bool ShowWeather { get; set; }
+
+        /// <summary>
+        /// "C" or "F"
+        /// </summary>
+        [DataMember]
+        public string TempUnit { get; set; }
+
+        [DataMember]
+        public string WeatherCity { get; set; }
+
+        [DataMember]
+        public double WeatherLat { get; set; }
+
+        [DataMember]
+        public double WeatherLon { get; set; }
+
+        [DataMember]
+        public string WeatherResolvedCity { get; set; }
+
+        [DataMember]
+        public bool ShowNextAlarm { get; set; }
+
+        [DataMember]
+        public bool AlwaysOnTop { get; set; }
+
+        [DataMember]
+        public bool Locked { get; set; }
+
+        [DataMember]
+        public bool ClickThroughWhenLocked { get; set; }
+
+        [DataMember]
+        public bool HasCustomPosition { get; set; }
+
+        [DataMember]
+        public int PosX { get; set; }
+
+        [DataMember]
+        public int PosY { get; set; }
+
+        public DesktopWidgetConfig()
+        {
+            InitDefaults();
+        }
+
+        [OnDeserializing]
+        private void OnDeserializing(StreamingContext context)
+        {
+            InitDefaults();
+        }
+
+        private void InitDefaults()
+        {
+            Enabled = true;
+            Style = "Minimal";
+            FontStyle = "Light";
+            ColorMode = "White";
+            ScalePercent = 100;
+            OpacityPercent = 96;
+            Use24Hour = true;
+            ShowSeconds = false;
+            ShowDate = true;
+            ShowWeather = true;
+            TempUnit = "C";
+            WeatherCity = "";
+            WeatherLat = 0.0;
+            WeatherLon = 0.0;
+            WeatherResolvedCity = "";
+            ShowNextAlarm = true;
+            AlwaysOnTop = false;
+            Locked = false;
+            ClickThroughWhenLocked = false;
+            HasCustomPosition = false;
+            PosX = 0;
+            PosY = 0;
+        }
+
+        public DesktopWidgetConfig Clone()
+        {
+            DesktopWidgetConfig copy = new DesktopWidgetConfig();
+            copy.Enabled = Enabled;
+            copy.Style = Style;
+            copy.FontStyle = FontStyle;
+            copy.ColorMode = ColorMode;
+            copy.ScalePercent = ScalePercent;
+            copy.OpacityPercent = OpacityPercent;
+            copy.Use24Hour = Use24Hour;
+            copy.ShowSeconds = ShowSeconds;
+            copy.ShowDate = ShowDate;
+            copy.ShowWeather = ShowWeather;
+            copy.TempUnit = TempUnit;
+            copy.WeatherCity = WeatherCity;
+            copy.WeatherLat = WeatherLat;
+            copy.WeatherLon = WeatherLon;
+            copy.WeatherResolvedCity = WeatherResolvedCity;
+            copy.ShowNextAlarm = ShowNextAlarm;
+            copy.AlwaysOnTop = AlwaysOnTop;
+            copy.Locked = Locked;
+            copy.ClickThroughWhenLocked = ClickThroughWhenLocked;
+            copy.HasCustomPosition = HasCustomPosition;
+            copy.PosX = PosX;
+            copy.PosY = PosY;
+            copy.Sanitize();
+            return copy;
+        }
+
+        public void Sanitize()
+        {
+            if (string.Equals(Style, "Frosted", StringComparison.OrdinalIgnoreCase)) Style = "Frosted";
+            else if (string.Equals(Style, "Glow", StringComparison.OrdinalIgnoreCase)) Style = "Glow";
+            else Style = "Minimal";
+
+            if (string.Equals(FontStyle, "Clean", StringComparison.OrdinalIgnoreCase)) FontStyle = "Clean";
+            else if (string.Equals(FontStyle, "Geometric", StringComparison.OrdinalIgnoreCase)) FontStyle = "Geometric";
+            else if (string.Equals(FontStyle, "Mono", StringComparison.OrdinalIgnoreCase)) FontStyle = "Mono";
+            else FontStyle = "Light";
+
+            if (string.Equals(ColorMode, "Warm", StringComparison.OrdinalIgnoreCase)) ColorMode = "Warm";
+            else if (string.Equals(ColorMode, "Ice", StringComparison.OrdinalIgnoreCase)) ColorMode = "Ice";
+            else if (string.Equals(ColorMode, "Accent", StringComparison.OrdinalIgnoreCase)) ColorMode = "Accent";
+            else ColorMode = "White";
+
+            if (ScalePercent < 60) ScalePercent = 60;
+            if (ScalePercent > 180) ScalePercent = 180;
+
+            if (OpacityPercent < 40) OpacityPercent = 40;
+            if (OpacityPercent > 100) OpacityPercent = 100;
+
+            TempUnit = string.Equals(TempUnit, "F", StringComparison.OrdinalIgnoreCase) ? "F" : "C";
+
+            WeatherCity = (WeatherCity ?? "").Replace('\r', ' ').Replace('\n', ' ').Trim();
+            if (WeatherCity.Length > 80) WeatherCity = WeatherCity.Substring(0, 80);
+
+            WeatherResolvedCity = (WeatherResolvedCity ?? "").Replace('\r', ' ').Replace('\n', ' ').Trim();
+            if (WeatherResolvedCity.Length > 80) WeatherResolvedCity = WeatherResolvedCity.Substring(0, 80);
+
+            if (double.IsNaN(WeatherLat) || double.IsInfinity(WeatherLat) || WeatherLat < -90.0 || WeatherLat > 90.0) WeatherLat = 0.0;
+            if (double.IsNaN(WeatherLon) || double.IsInfinity(WeatherLon) || WeatherLon < -180.0 || WeatherLon > 180.0) WeatherLon = 0.0;
         }
     }
 
@@ -463,6 +667,12 @@ namespace UltimateAlarm.Core
 
         [DataMember]
         public bool IsTest { get; set; }
+
+        [DataMember]
+        public string ChallengePrompt { get; set; }
+
+        [DataMember]
+        public bool RequiresPin { get; set; }
     }
 
     [DataContract]
@@ -622,6 +832,18 @@ namespace UltimateAlarm.Core
 
         [DataMember]
         public int ScreenSaverTimeoutSeconds { get; set; }
+
+        [DataMember]
+        public bool ServiceBinaryHardened { get; set; }
+
+        [DataMember]
+        public bool DataFolderHardened { get; set; }
+
+        [DataMember]
+        public bool ConfigIntegrityValid { get; set; }
+
+        [DataMember]
+        public bool ServerChallengeEnforced { get; set; }
     }
 
     [DataContract]
@@ -724,5 +946,11 @@ namespace UltimateAlarm.Core
 
         [DataMember]
         public string StringParam { get; set; }
+
+        [DataMember]
+        public string SecondaryParam { get; set; }
+
+        [DataMember]
+        public DesktopWidgetConfig Widget { get; set; }
     }
 }

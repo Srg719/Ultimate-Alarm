@@ -33,7 +33,9 @@ $CoreSources = @(
     (Join-Path $Root "src\Core\AudioRouter.cs"),
     (Join-Path $Root "src\Core\SecurityHelper.cs"),
     (Join-Path $Root "src\Core\PowerWakeManager.cs"),
-    (Join-Path $Root "src\Core\IpcProtocol.cs")
+    (Join-Path $Root "src\Core\IpcProtocol.cs"),
+    (Join-Path $Root "src\Core\WeatherService.cs"),
+    (Join-Path $Root "src\Core\DisplayWakeManager.cs")
 )
 
 $ServiceSources = @(
@@ -47,6 +49,8 @@ $UiSources = @(
     (Join-Path $Root "src\UI\ModernControls.cs"),
     (Join-Path $Root "src\UI\Dialogs.cs"),
     (Join-Path $Root "src\UI\SetupWizardForm.cs"),
+    (Join-Path $Root "src\UI\DesktopClockRenderer.cs"),
+    (Join-Path $Root "src\UI\DesktopClockWidgetForm.cs"),
     (Join-Path $Root "src\UI\MainForm.cs"),
     (Join-Path $Root "src\UI\Program.cs")
 )
@@ -70,6 +74,7 @@ $appArgs = @(
     "/r:System.Windows.Forms.dll",
     "/r:System.Runtime.Serialization.dll",
     "/r:System.ServiceProcess.dll",
+    "/r:System.Security.dll",
     $AsmInfo
 ) + $CoreSources + $ServiceSources + $UiSources
 
@@ -90,6 +95,7 @@ $cliArgs = @(
     "/r:System.Core.dll",
     "/r:System.Runtime.Serialization.dll",
     "/r:System.ServiceProcess.dll",
+    "/r:System.Security.dll",
     $AsmInfo
 ) + $CoreSources + @((Join-Path $Root "src\Cli\Program.cs"))
 

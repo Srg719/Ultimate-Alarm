@@ -668,7 +668,8 @@ namespace UltimateAlarm.UI
         ChevronLeft,
         ChevronRight,
         Folder,
-        Lock
+        Lock,
+        Widget
     }
 
     internal static class UiIcons
@@ -838,6 +839,12 @@ namespace UltimateAlarm.UI
                     case UiGlyph.Lock:
                         g.DrawArc(pen, x + s * 0.30f, y + s * 0.14f, s * 0.40f, s * 0.38f, 180, 180);
                         g.DrawRectangle(pen, x + s * 0.22f, y + s * 0.44f, s * 0.56f, s * 0.40f);
+                        break;
+
+                    case UiGlyph.Widget:
+                        g.DrawEllipse(pen, x + s * 0.14f, y + s * 0.14f, s * 0.72f, s * 0.72f);
+                        g.DrawLine(pen, x + s * 0.50f, y + s * 0.50f, x + s * 0.50f, y + s * 0.30f);
+                        g.DrawLine(pen, x + s * 0.50f, y + s * 0.50f, x + s * 0.67f, y + s * 0.50f);
                         break;
                 }
             }

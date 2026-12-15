@@ -70,6 +70,7 @@ namespace UltimateAlarm.Core
         public static string LogsDir { get { return Path.Combine(RootDir, "logs"); } }
         public static string ConfigPath { get { return Path.Combine(DataDir, "alarms.json"); } }
         public static string ConfigBackupPath { get { return Path.Combine(DataDir, "alarms.json.bak"); } }
+        public static string ConfigHmacPath { get { return Path.Combine(DataDir, "alarms.json.hmac"); } }
         public static string ActiveRingPath { get { return Path.Combine(DataDir, "active_ring.json"); } }
         public static string BootLockMarkerPath { get { return Path.Combine(DataDir, "boot_lock.txt"); } }
         public static string LogFilePath { get { return Path.Combine(LogsDir, "ultimate-alarm.log"); } }
@@ -98,6 +99,11 @@ namespace UltimateAlarm.Core
         public static void Error(string component, string message)
         {
             Write("ERROR", component, message);
+        }
+
+        public static void Security(string component, string message)
+        {
+            Write("SECURITY", component, message);
         }
 
         private static void Write(string level, string component, string message)
@@ -309,6 +315,7 @@ namespace UltimateAlarm.Core
                         AppPaths.EnsureDirectories();
                         string json = JsonHelper.Serialize(config);
                         WriteAtomic(AppPaths.ConfigPath, AppPaths.ConfigBackupPath, json);
+                        SecurityHelper.TrySealConfigFile(AppPaths.ConfigPath);
                     }
                     finally
                     {

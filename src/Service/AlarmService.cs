@@ -39,11 +39,17 @@ namespace UltimateAlarm.CoreService
         private int _activeIpcHandlers;
         private int _timeSyncInProgress;
         private bool _loggedCmosHoldWarning;
+        private string _preWokenAlarmKey = "";
 
-        // PIN verification brute-force rate limiting
+        // PIN & challenge brute-force rate limiting + IPC write throttling
         private readonly object _pinLock = new object();
         private int _pinFailCount;
         private DateTime _pinLockoutUntilUtc = DateTime.MinValue;
+        private string _activeChallengeAnswer = "";
+        private bool _activeChallengeRequiresPin;
+        private readonly object _rateLimitLock = new object();
+        private DateTime _rateWindowStartUtc = DateTime.UtcNow;
+        private int _nonAdminWritesInWindow;
 
         public AlarmService()
         {
@@ -63,6 +69,18 @@ namespace UltimateAlarm.CoreService
             if (IsRunningAsSystem())
             {
                 AlarmConfig startCfg = _store.LoadConfig();
+                string sealDetail;
+                if (!SecurityHelper.VerifyConfigSeal(AppPaths.ConfigPath, out sealDetail))
+                {
+                    if (File.Exists(AppPaths.ConfigHmacPath))
+                    {
+                        AppLogger.Security("ConfigIntegrity", "Startup integrity check failed: " + sealDetail);
+                    }
+                    else
+                    {
+                        SecurityHelper.TrySealConfigFile(AppPaths.ConfigPath);
+                    }
+                }
                 SecurityHelper.MigrateLegacyTrayRunKeyIfNeeded(startCfg.LaunchUiInTrayAtLogon);
                 if (startCfg.LaunchUiInTrayAtLogon)
                 {
@@ -171,6 +189,22 @@ namespace UltimateAlarm.CoreService
                 PowerWakeManager.SetExecutionHold(true, true);
                 ThreadPool.QueueUserWorkItem(delegate
                 {
+                    try
+                    {
+                        AlarmConfig pCfg = _store.LoadConfig();
+                        if (pCfg.AutoWakeHdmiMonitor)
+                        {
+                            DateTime pNow = TrustedClock.GetNow(pCfg.TimeZoneId);
+                            DateTime? pNext = ComputeNextWakeTime(pCfg, pNow);
+                            bool ringNow;
+                            lock (_stateLock) { ringNow = _activeRing != null; }
+                            if (ringNow || (pNext.HasValue && (pNext.Value - pNow).TotalSeconds <= 120.0))
+                            {
+                                TriggerConsoleDisplayWake(true);
+                            }
+                        }
+                    }
+                    catch { }
                     Thread.Sleep(1500);
                     if (TrustedClock.SyncFromInternet())
                     {
@@ -395,6 +429,20 @@ namespace UltimateAlarm.CoreService
                     {
                         keepAwakeForPending = true;
                     }
+                    if (nextWake.HasValue && cfg.AutoWakeHdmiMonitor && cfg.PreWakeHdmiMonitor)
+                    {
+                        double secsLeft = (nextWake.Value - now).TotalSeconds;
+                        if (secsLeft > 0.0 && secsLeft <= 14.0)
+                        {
+                            string wakeKey = nextWake.Value.ToString("yyyy-MM-dd@HH:mm", CultureInfo.InvariantCulture);
+                            if (!string.Equals(_preWokenAlarmKey, wakeKey, StringComparison.Ordinal))
+                            {
+                                _preWokenAlarmKey = wakeKey;
+                                AppLogger.Info("Scheduler", "Pre-waking HDMI monitor before alarm (" + (int)secsLeft + "s remaining).");
+                                ThreadPool.QueueUserWorkItem(delegate { TriggerConsoleDisplayWake(true); });
+                            }
+                        }
+                    }
 
                     lock (_stateLock)
                     {
@@ -484,6 +532,25 @@ namespace UltimateAlarm.CoreService
             lock (_stateLock)
             {
                 StopRingingInternal(false);
+                if (!ring.IsTest)
+                {
+                    AlarmConfig ringCfg = _store.LoadConfig();
+                    string prompt;
+                    string answer;
+                    bool reqPin;
+                    SecurityHelper.GenerateServerChallenge(ring.ChallengeType, ringCfg, out prompt, out answer, out reqPin);
+                    ring.ChallengePrompt = prompt;
+                    ring.RequiresPin = reqPin;
+                    _activeChallengeAnswer = answer;
+                    _activeChallengeRequiresPin = reqPin;
+                }
+                else
+                {
+                    ring.ChallengePrompt = "";
+                    ring.RequiresPin = false;
+                    _activeChallengeAnswer = "";
+                    _activeChallengeRequiresPin = false;
+                }
                 _activeRing = ring;
                 _ringStartUtc = DateTime.UtcNow;
                 _store.SaveActiveRing(ring);
@@ -505,6 +572,8 @@ namespace UltimateAlarm.CoreService
             lock (_stateLock)
             {
                 _activeRing = null;
+                _activeChallengeAnswer = "";
+                _activeChallengeRequiresPin = false;
                 if (clearPersistedRing)
                 {
                     _store.SaveActiveRing(null);
@@ -639,6 +708,34 @@ namespace UltimateAlarm.CoreService
 
         private static bool TryLaunchConsoleSessionWorker(out Process process, out uint sessionId, out string tokenKind, out string error)
         {
+            return TryLaunchConsoleProcess("--audio-worker", out process, out sessionId, out tokenKind, out error);
+        }
+
+        private void TriggerConsoleDisplayWake(bool force)
+        {
+            try
+            {
+                if (IsRunningAsSystem())
+                {
+                    Process p;
+                    uint sid;
+                    string kind;
+                    string err;
+                    string arg = force ? "--wake-display-force" : "--wake-display";
+                    if (TryLaunchConsoleProcess(arg, out p, out sid, out kind, out err))
+                    {
+                        try { p.WaitForExit(3500); } catch { }
+                        try { p.Dispose(); } catch { }
+                        return;
+                    }
+                }
+                DisplayWakeManager.WakeMonitors(force, force);
+            }
+            catch { }
+        }
+
+        private static bool TryLaunchConsoleProcess(string arguments, out Process process, out uint sessionId, out string tokenKind, out string error)
+        {
             process = null;
             sessionId = NativeMethods.WTSGetActiveConsoleSessionId();
             tokenKind = "None";
@@ -651,7 +748,12 @@ namespace UltimateAlarm.CoreService
             }
 
             string exePath = System.Reflection.Assembly.GetExecutingAssembly().Location;
-            string cmdLine = "\"" + exePath + "\" --audio-worker";
+            if (!SecurityHelper.IsSafeNonReparseBinary(exePath))
+            {
+                error = "Unsafe or missing service executable path.";
+                return false;
+            }
+            string cmdLine = "\"" + exePath + "\" " + arguments;
 
             // 1. Prefer the active interactive user's token whenever a user is logged into the console session
             //    (works both unlocked and Win+L locked). This gives Audiosrv the real user session context so
@@ -1008,9 +1110,138 @@ namespace UltimateAlarm.CoreService
             return true;
         }
 
+        private bool CheckChallengeLockout(out string error)
+        {
+            error = null;
+            lock (_pinLock)
+            {
+                if (DateTime.UtcNow < _pinLockoutUntilUtc)
+                {
+                    int waitSecs = Math.Max(1, (int)Math.Ceiling((_pinLockoutUntilUtc - DateTime.UtcNow).TotalSeconds));
+                    error = "Too many failed attempts. Wait " + waitSecs + "s.";
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private void RecordChallengeFailure(string context)
+        {
+            lock (_pinLock)
+            {
+                _pinFailCount++;
+                if (_pinFailCount >= 5)
+                {
+                    int cooldown = Math.Min(120, 15 * (1 << Math.Min(3, _pinFailCount - 5)));
+                    _pinLockoutUntilUtc = DateTime.UtcNow.AddSeconds(cooldown);
+                    AppLogger.Security("Security", context + " brute-force throttle engaged (" + _pinFailCount + " fails, cooldown=" + cooldown + "s).");
+                }
+            }
+        }
+
+        private void ResetChallengeFailures()
+        {
+            lock (_pinLock)
+            {
+                _pinFailCount = 0;
+                _pinLockoutUntilUtc = DateTime.MinValue;
+            }
+        }
+
+        private bool VerifyPinWithThrottle(string candidatePin, AlarmConfig cfg, out string error)
+        {
+            if (!CheckChallengeLockout(out error))
+            {
+                return false;
+            }
+            bool ok = cfg != null && SecurityHelper.VerifyPin(candidatePin ?? "", cfg.DismissPinHash, cfg.DismissPinSalt);
+            if (ok)
+            {
+                ResetChallengeFailures();
+                return true;
+            }
+            RecordChallengeFailure("PIN");
+            error = "Incorrect Dismiss PIN.";
+            return false;
+        }
+
+        private bool AllowNonAdminWriteCommand(string cmd, bool callerPrivileged)
+        {
+            if (callerPrivileged || IsRunningAsSystem()) return true;
+            if (cmd == "GET_STATUS" || cmd == "GET_DIAGNOSTICS" || cmd == "VERIFY_PIN" || cmd == "DISMISS" || cmd == "SNOOZE")
+            {
+                return true;
+            }
+            lock (_rateLimitLock)
+            {
+                DateTime utcNow = DateTime.UtcNow;
+                if ((utcNow - _rateWindowStartUtc).TotalSeconds >= 60.0)
+                {
+                    _rateWindowStartUtc = utcNow;
+                    _nonAdminWritesInWindow = 0;
+                }
+                _nonAdminWritesInWindow++;
+                return _nonAdminWritesInWindow <= 90;
+            }
+        }
+
         private ServiceStatusResponse ProcessCommand(IpcRequest req, bool callerPrivileged)
         {
             string cmd = (req != null && req.Command != null) ? req.Command.ToUpperInvariant() : "GET_STATUS";
+            if (!AllowNonAdminWriteCommand(cmd, callerPrivileged))
+            {
+                AppLogger.Security("IPC", "Rate-limited unprivileged IPC write command: " + cmd);
+                ServiceStatusResponse throttled = BuildStatusResponse(false);
+                throttled.Success = false;
+                throttled.Error = "Too many IPC write requests. Slow down.";
+                return throttled;
+            }
+
+            string activeRingAlarmId = null;
+            bool realAlarmRinging = false;
+            lock (_stateLock)
+            {
+                if (_activeRing != null && !_activeRing.IsTest)
+                {
+                    realAlarmRinging = true;
+                    activeRingAlarmId = _activeRing.AlarmId;
+                }
+            }
+
+            if (realAlarmRinging)
+            {
+                bool blocked = false;
+                if (cmd == "DELETE_ALARM" || cmd == "SET_PINNED_SPEAKER")
+                {
+                    blocked = true;
+                }
+                else if (cmd == "TOGGLE_ALARM" && req != null && !req.BoolFlag)
+                {
+                    blocked = true;
+                }
+                else if (cmd == "ADD_OR_UPDATE_ALARM" && req != null && req.Alarm != null &&
+                         !string.IsNullOrEmpty(activeRingAlarmId) &&
+                         string.Equals(req.Alarm.Id, activeRingAlarmId, StringComparison.OrdinalIgnoreCase))
+                {
+                    blocked = true;
+                }
+                else if (cmd == "SET_AUDIO_POLICY" && req != null &&
+                         (req.StringParam == "VOLUME" || req.StringParam == "HDMI" ||
+                          req.StringParam == "HEADPHONES" || req.StringParam == "RINGALL"))
+                {
+                    blocked = true;
+                }
+
+                if (blocked)
+                {
+                    AppLogger.Security("AntiTamper", "Blocked '" + cmd + "' while real alarm '" + activeRingAlarmId + "' is ringing.");
+                    ServiceStatusResponse lockedResp = BuildStatusResponse(false);
+                    lockedResp.Success = false;
+                    lockedResp.Error = "Blocked while an alarm is actively ringing. Solve the dismiss challenge first.";
+                    return lockedResp;
+                }
+            }
+
             AlarmConfig currentCfg = _store.LoadConfig();
             DateTime now = TrustedClock.GetNow(currentCfg.TimeZoneId);
 
@@ -1109,19 +1340,62 @@ namespace UltimateAlarm.CoreService
             }
             else if (cmd == "DISMISS")
             {
+                string rejectError = null;
                 lock (_stateLock)
                 {
                     if (_activeRing != null)
                     {
                         bool wasTest = _activeRing.IsTest;
-                        string aid = _activeRing.AlarmId;
-                        string occ = _activeRing.OccurrenceKey;
-                        StopRingingInternal(true);
                         if (!wasTest)
                         {
-                            MarkAlarmDismissed(aid, occ);
+                            string candidate = req != null ? (req.StringParam ?? "") : "";
+                            if (_activeChallengeRequiresPin)
+                            {
+                                string pinErr;
+                                if (!VerifyPinWithThrottle(candidate, _store.LoadConfig(), out pinErr))
+                                {
+                                    rejectError = pinErr;
+                                    AppLogger.Security("Challenge", "Rejected DISMISS (PIN check failed).");
+                                }
+                            }
+                            else if (!string.IsNullOrEmpty(_activeChallengeAnswer))
+                            {
+                                string lockErr;
+                                if (!CheckChallengeLockout(out lockErr))
+                                {
+                                    rejectError = lockErr;
+                                }
+                                else if (!SecurityHelper.FixedTimeEqualsString(candidate, _activeChallengeAnswer, true))
+                                {
+                                    RecordChallengeFailure("Challenge");
+                                    rejectError = "Incorrect challenge answer.";
+                                    AppLogger.Security("Challenge", "Rejected DISMISS (challenge answer mismatch).");
+                                }
+                                else
+                                {
+                                    ResetChallengeFailures();
+                                }
+                            }
+                        }
+
+                        if (string.IsNullOrEmpty(rejectError))
+                        {
+                            string aid = _activeRing.AlarmId;
+                            string occ = _activeRing.OccurrenceKey;
+                            StopRingingInternal(true);
+                            if (!wasTest)
+                            {
+                                MarkAlarmDismissed(aid, occ);
+                            }
                         }
                     }
+                }
+                if (!string.IsNullOrEmpty(rejectError))
+                {
+                    ServiceStatusResponse rej = BuildStatusResponse(false);
+                    rej.Success = false;
+                    rej.Error = rejectError;
+                    return rej;
                 }
                 _wakeTickEvent.Set();
             }
@@ -1197,6 +1471,14 @@ namespace UltimateAlarm.CoreService
             }
             else if (cmd == "SET_AUDIO_POLICY")
             {
+                if (req.StringParam == "AUTOLOCK" && !callerPrivileged && !IsRunningAsSystem())
+                {
+                    AppLogger.Security("Security", "Blocked unprivileged IPC attempt to modify AutoLockOnBoot.");
+                    ServiceStatusResponse denied = BuildStatusResponse(false);
+                    denied.Success = false;
+                    denied.Error = "Administrator privilege is required to change Auto-Lock on Boot.";
+                    return denied;
+                }
                 AlarmConfig cfg = _store.LoadConfig();
                 if (req.StringParam == "HDMI") cfg.AllowHdmiFallback = req.BoolFlag;
                 if (req.StringParam == "HEADPHONES") cfg.AllowHeadphoneFallback = req.BoolFlag;
@@ -1204,8 +1486,78 @@ namespace UltimateAlarm.CoreService
                 if (req.StringParam == "VOLUME") cfg.AlarmVolumePercent = AudioRouter.ClampVolumePercent(req.IntParam);
                 if (req.StringParam == "TASKBACKUP") cfg.EnableTaskSchedulerWakeBackup = req.BoolFlag;
                 if (req.StringParam == "AUTOLOCK") cfg.AutoLockOnBoot = req.BoolFlag;
+                if (req.StringParam == "AUTOWAKEHDMI") cfg.AutoWakeHdmiMonitor = req.BoolFlag;
+                if (req.StringParam == "PREWAKEHDMI") cfg.PreWakeHdmiMonitor = req.BoolFlag;
                 _store.SaveConfig(cfg);
                 _wakeTickEvent.Set();
+            }
+            else if (cmd == "SET_DISMISS_PIN")
+            {
+                AlarmConfig cfg = _store.LoadConfig();
+                bool hasPin = !string.IsNullOrEmpty(cfg.DismissPinHash);
+                if (hasPin && !callerPrivileged && !IsRunningAsSystem())
+                {
+                    string pinErr;
+                    if (!VerifyPinWithThrottle(req.SecondaryParam ?? "", cfg, out pinErr))
+                    {
+                        AppLogger.Security("PIN", "Blocked SET_DISMISS_PIN due to invalid current PIN.");
+                        ServiceStatusResponse denied = BuildStatusResponse(false);
+                        denied.Success = false;
+                        denied.Error = "Current PIN is required and did not match (" + pinErr + ")";
+                        return denied;
+                    }
+                }
+                string newPin = (req.StringParam ?? "").Trim();
+                if (string.IsNullOrEmpty(newPin))
+                {
+                    if (!callerPrivileged && !IsRunningAsSystem() && !hasPin)
+                    {
+                        return BuildStatusResponse(false);
+                    }
+                    cfg.DismissPinHash = "";
+                    cfg.DismissPinSalt = "";
+                    AppLogger.Security("PIN", "Dismiss PIN cleared.");
+                }
+                else
+                {
+                    if (newPin.Length < 4 || newPin.Length > 32)
+                    {
+                        ServiceStatusResponse badPin = BuildStatusResponse(false);
+                        badPin.Success = false;
+                        badPin.Error = "Dismiss PIN must be between 4 and 32 characters.";
+                        return badPin;
+                    }
+                    string hash;
+                    string salt;
+                    SecurityHelper.CreatePinHash(newPin, out hash, out salt);
+                    cfg.DismissPinHash = hash;
+                    cfg.DismissPinSalt = salt;
+                    AppLogger.Security("PIN", "Dismiss PIN updated using PBKDF2-HMAC-SHA256.");
+                }
+                _store.SaveConfig(cfg);
+                return BuildStatusResponse(false);
+            }
+            else if (cmd == "HARDEN_SECURITY")
+            {
+                if (!callerPrivileged && !IsRunningAsSystem())
+                {
+                    ServiceStatusResponse denied = BuildStatusResponse(false);
+                    denied.Success = false;
+                    denied.Error = "Administrator or Service privilege is required to harden ACLs.";
+                    return denied;
+                }
+                string hLog;
+                string hErr;
+                bool ok = SecurityHelper.HardenFileSystemAcls(out hLog, out hErr);
+                ServiceStatusResponse hResp = BuildStatusResponse(true);
+                hResp.Success = ok;
+                hResp.Error = ok ? hLog.Trim() : hErr;
+                return hResp;
+            }
+            else if (cmd == "WAKE_DISPLAY")
+            {
+                TriggerConsoleDisplayWake(req.BoolFlag);
+                return BuildStatusResponse(false);
             }
             else if (cmd == "SET_UI_THEME")
             {
@@ -1217,6 +1569,14 @@ namespace UltimateAlarm.CoreService
                 AlarmConfig cfg = _store.LoadConfig();
                 cfg.UiTheme = safeTheme;
                 _store.SaveConfig(cfg);
+            }
+            else if (cmd == "SET_WIDGET_CONFIG" && req.Widget != null)
+            {
+                AlarmConfig cfg = _store.LoadConfig();
+                req.Widget.Sanitize();
+                cfg.Widget = req.Widget;
+                _store.SaveConfig(cfg);
+                return BuildStatusResponse(false);
             }
             else if (cmd == "APPLY_SETUP_CONFIG" && req.Config != null)
             {
@@ -1367,40 +1727,11 @@ namespace UltimateAlarm.CoreService
             else if (cmd == "VERIFY_PIN")
             {
                 ServiceStatusResponse resp = new ServiceStatusResponse();
-                lock (_pinLock)
-                {
-                    if (DateTime.UtcNow < _pinLockoutUntilUtc)
-                    {
-                        int waitSecs = Math.Max(1, (int)Math.Ceiling((_pinLockoutUntilUtc - DateTime.UtcNow).TotalSeconds));
-                        resp.Success = false;
-                        resp.Error = "Too many failed PIN attempts. Wait " + waitSecs + "s.";
-                        return resp;
-                    }
-                }
-
                 AlarmConfig cfg = _store.LoadConfig();
-                bool ok = SecurityHelper.VerifyPin(req.StringParam ?? "", cfg.DismissPinHash, cfg.DismissPinSalt);
-                lock (_pinLock)
-                {
-                    if (ok)
-                    {
-                        _pinFailCount = 0;
-                        _pinLockoutUntilUtc = DateTime.MinValue;
-                    }
-                    else
-                    {
-                        _pinFailCount++;
-                        if (_pinFailCount >= 5)
-                        {
-                            int cooldown = Math.Min(120, 15 * (1 << Math.Min(3, _pinFailCount - 5)));
-                            _pinLockoutUntilUtc = DateTime.UtcNow.AddSeconds(cooldown);
-                            AppLogger.Warn("Security", "PIN brute-force throttle engaged (" + _pinFailCount + " fails, cooldown=" + cooldown + "s).");
-                        }
-                    }
-                }
-
+                string pinErr;
+                bool ok = VerifyPinWithThrottle(req.StringParam ?? "", cfg, out pinErr);
                 resp.Success = ok;
-                if (!ok) resp.Error = "Incorrect PIN.";
+                if (!ok) resp.Error = pinErr;
                 return resp;
             }
 

@@ -168,19 +168,7 @@ namespace UltimateAlarm.Core
         {
             try
             {
-                SetExecutionHold(true, true);
-                NativeMethods.INPUT[] inputs = new NativeMethods.INPUT[1];
-                inputs[0].type = NativeMethods.INPUT_MOUSE;
-                inputs[0].U.mi = new NativeMethods.MOUSEINPUT
-                {
-                    dx = 0,
-                    dy = 0,
-                    mouseData = 0,
-                    dwFlags = NativeMethods.MOUSEEVENTF_MOVE,
-                    time = 0,
-                    dwExtraInfo = IntPtr.Zero
-                };
-                NativeMethods.SendInput(1, inputs, Marshal.SizeOf(typeof(NativeMethods.INPUT)));
+                DisplayWakeManager.WakeMonitors(false, false);
             }
             catch { }
         }
@@ -655,6 +643,12 @@ namespace UltimateAlarm.Core
             d.AutoLogonUser = autoUser;
             d.HasLsaPasswordStored = d.AutoLogonEnabled;
             d.AutoLockOnBoot = cfg != null && cfg.AutoLockOnBoot;
+
+            d.ServiceBinaryHardened = SecurityHelper.IsServiceBinaryAclHardened();
+            d.DataFolderHardened = SecurityHelper.IsDataFolderAclHardened();
+            string sealDetail;
+            d.ConfigIntegrityValid = SecurityHelper.VerifyConfigSeal(AppPaths.ConfigPath, out sealDetail);
+            d.ServerChallengeEnforced = true;
 
             HardwareInfo hw = SecurityHelper.GetHardwareInfo();
             d.MotherboardManufacturer = hw.BaseBoardManufacturer;

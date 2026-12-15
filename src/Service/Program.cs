@@ -16,7 +16,9 @@ namespace UltimateAlarm.CoreService
                    string.Equals(arg, "--audio-worker", StringComparison.OrdinalIgnoreCase) ||
                    string.Equals(arg, "--console", StringComparison.OrdinalIgnoreCase) ||
                    string.Equals(arg, "--lock-session", StringComparison.OrdinalIgnoreCase) ||
-                   string.Equals(arg, "--ensure-service", StringComparison.OrdinalIgnoreCase);
+                   string.Equals(arg, "--ensure-service", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(arg, "--wake-display", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(arg, "--wake-display-force", StringComparison.OrdinalIgnoreCase);
         }
 
         public static int Run(string[] args)
@@ -56,6 +58,15 @@ namespace UltimateAlarm.CoreService
             if (string.Equals(args[0], "--ensure-service", StringComparison.OrdinalIgnoreCase))
             {
                 return EnsureServiceRunning();
+            }
+
+            if (string.Equals(args[0], "--wake-display", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(args[0], "--wake-display-force", StringComparison.OrdinalIgnoreCase))
+            {
+                bool force = string.Equals(args[0], "--wake-display-force", StringComparison.OrdinalIgnoreCase);
+                DisplayWakeReport rep = DisplayWakeManager.WakeMonitors(true, force);
+                AppLogger.Info("DisplayWake", "Console helper finished: " + rep.Summary);
+                return 0;
             }
 
             return 1;
@@ -140,42 +151,53 @@ namespace UltimateAlarm.CoreService
                 }
 
                 PowerWakeManager.DisablePowerThrottling();
-                PowerWakeManager.WakeDisplayAndDismissScreenSaver();
-
-                using (ManualResetEvent localStop = new ManualResetEvent(false))
+                using (DisplayPowerHold displayHold = new DisplayPowerHold("UltimateAlarm Active Alarm"))
                 {
-                    EventWaitHandle globalStop = AlarmService.OpenOrCreateStopEvent(true);
-                    int tickCount = 0;
-                    Thread watcher = new Thread(delegate()
+                    bool wakeHdmi = cfg == null || cfg.AutoWakeHdmiMonitor;
+                    if (wakeHdmi)
                     {
-                        while (!localStop.WaitOne(200))
+                        DisplayWakeReport wakeRep = DisplayWakeManager.WakeMonitors(true, false);
+                        if (wakeRep.DetectedMonitorOff || wakeRep.TopologyResignalTriggered)
                         {
-                            tickCount++;
-                            if (tickCount % 40 == 0)
-                            {
-                                PowerWakeManager.WakeDisplayAndDismissScreenSaver();
-                            }
-                            if (globalStop != null && globalStop.WaitOne(0))
-                            {
-                                localStop.Set();
-                                break;
-                            }
-                            if (!File.Exists(AppPaths.ActiveRingPath))
-                            {
-                                localStop.Set();
-                                break;
-                            }
+                            Thread.Sleep(700);
                         }
-                    });
-                    watcher.IsBackground = true;
-                    watcher.Start();
+                    }
 
-                    AudioRouter.PlayAlarmLoop(cfg, ring, localStop, maxSecondsOverride);
-                    localStop.Set();
-                    watcher.Join(500);
-                    if (globalStop != null)
+                    using (ManualResetEvent localStop = new ManualResetEvent(false))
                     {
-                        globalStop.Close();
+                        EventWaitHandle globalStop = AlarmService.OpenOrCreateStopEvent(true);
+                        int tickCount = 0;
+                        Thread watcher = new Thread(delegate()
+                        {
+                            while (!localStop.WaitOne(200))
+                            {
+                                tickCount++;
+                                if (tickCount % 40 == 0 && wakeHdmi)
+                                {
+                                    DisplayWakeManager.WakeMonitors(false, false);
+                                }
+                                if (globalStop != null && globalStop.WaitOne(0))
+                                {
+                                    localStop.Set();
+                                    break;
+                                }
+                                if (!File.Exists(AppPaths.ActiveRingPath))
+                                {
+                                    localStop.Set();
+                                    break;
+                                }
+                            }
+                        });
+                        watcher.IsBackground = true;
+                        watcher.Start();
+
+                        AudioRouter.PlayAlarmLoop(cfg, ring, localStop, maxSecondsOverride);
+                        localStop.Set();
+                        watcher.Join(500);
+                        if (globalStop != null)
+                        {
+                            globalStop.Close();
+                        }
                     }
                 }
 

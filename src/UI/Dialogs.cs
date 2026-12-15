@@ -479,6 +479,8 @@ namespace UltimateAlarm.UI
         private System.Windows.Forms.Timer _uiTimer;
         private Icon _ringIcon;
         private bool _pulseFlip;
+        private bool _allowClose;
+        private int _tickCounter;
 
         public RingChallengeForm(ActiveRingState ring, AlarmConfig config)
             : base(false, false, false, false)
@@ -521,7 +523,16 @@ namespace UltimateAlarm.UI
 
             string prompt;
             bool isPin;
-            _expectedAnswer = GenerateChallenge(ring.ChallengeType, config, out prompt, out isPin);
+            if (!ring.IsTest && !string.IsNullOrEmpty(ring.ChallengePrompt))
+            {
+                prompt = ring.ChallengePrompt;
+                isPin = ring.RequiresPin;
+                _expectedAnswer = "";
+            }
+            else
+            {
+                _expectedAnswer = GenerateChallenge(ring.ChallengeType, config, out prompt, out isPin);
+            }
             _isPinChallenge = isPin;
 
             Label lblPrompt = new Label
@@ -542,7 +553,8 @@ namespace UltimateAlarm.UI
                 TextAlign = HorizontalAlignment.Center,
                 UseSystemPasswordChar = isPin
             };
-            if (string.IsNullOrEmpty(_expectedAnswer) && !isPin)
+            bool noTextChallenge = !isPin && string.Equals(ring.ChallengeType, "None", StringComparison.OrdinalIgnoreCase);
+            if (noTextChallenge || (string.IsNullOrEmpty(_expectedAnswer) && !isPin && string.IsNullOrEmpty(ring.ChallengePrompt)))
             {
                 _txtAnswer.Visible = false;
             }
@@ -579,6 +591,7 @@ namespace UltimateAlarm.UI
             btnSnooze.Click += delegate
             {
                 IpcProtocol.SendRequest(new IpcRequest { Command = "SNOOZE", IntParam = ring.SnoozeMinutes }, 1500);
+                _allowClose = true;
                 Close();
             };
 
@@ -594,13 +607,52 @@ namespace UltimateAlarm.UI
                 SetTitleBarColor(hdrCol);
                 TimeSpan elapsed = DateTime.UtcNow - _openedUtc;
                 _lblTimer.Text = string.Format("{0}% Speaker Volume Active  ·  Ringing: {1:00}:{2:00}", activeVol, (int)elapsed.TotalMinutes, elapsed.Seconds);
+                _tickCounter++;
+                if (_tickCounter % 6 == 0 && !Focused)
+                {
+                    try { TopMost = true; } catch { }
+                }
             };
             _uiTimer.Start();
+        }
+
+        public void ForceCloseFromService()
+        {
+            _allowClose = true;
+            Close();
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (!_allowClose && (_ring == null || !_ring.IsTest) && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                if (_lblError != null)
+                {
+                    _lblError.Text = "Complete the challenge or click Snooze to stop the alarm.";
+                }
+                return;
+            }
+            base.OnFormClosing(e);
         }
 
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
+            ThreadPool.QueueUserWorkItem(delegate { DisplayWakeManager.WakeMonitors(false, false); });
+            try
+            {
+                NativeMethods.FLASHWINFO fw = new NativeMethods.FLASHWINFO
+                {
+                    cbSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(NativeMethods.FLASHWINFO)),
+                    hwnd = Handle,
+                    dwFlags = NativeMethods.FLASHW_ALL | NativeMethods.FLASHW_TIMERNOFG,
+                    uCount = 0,
+                    dwTimeout = 0
+                };
+                NativeMethods.FlashWindowEx(ref fw);
+            }
+            catch { }
             if (_txtAnswer != null && _txtAnswer.Visible)
             {
                 _txtAnswer.Inner.Focus();
@@ -622,29 +674,33 @@ namespace UltimateAlarm.UI
         private void TryDismiss()
         {
             string entry = (_txtAnswer.Text ?? "").Trim();
+
+            // Primary: Server-side challenge & PIN enforcement via Service IPC
+            ServiceStatusResponse dismissResp = IpcProtocol.SendRequest(new IpcRequest
+            {
+                Command = "DISMISS",
+                StringParam = entry
+            }, 1500);
+
+            if (dismissResp != null && dismissResp.Success)
+            {
+                _allowClose = true;
+                Close();
+                return;
+            }
+
+            if (dismissResp != null && !dismissResp.Success && dismissResp.Config != null && !string.IsNullOrEmpty(dismissResp.Error))
+            {
+                // Service explicitly rejected the answer / PIN or enforced cooldown
+                RejectInput(dismissResp.Error);
+                return;
+            }
+
+            // Offline fallback when UltimateAlarmService is stopped
             if (_isPinChallenge)
             {
-                ServiceStatusResponse pinResp = IpcProtocol.SendRequest(new IpcRequest { Command = "VERIFY_PIN", StringParam = entry }, 1500);
-                bool valid = false;
-                if (pinResp != null && pinResp.Success)
-                {
-                    valid = true;
-                }
-                else if (pinResp != null && !string.IsNullOrEmpty(pinResp.Error) &&
-                         (pinResp.Error.IndexOf("Incorrect PIN", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                          pinResp.Error.IndexOf("Too many failed", StringComparison.OrdinalIgnoreCase) >= 0))
-                {
-                    // Service explicitly rejected or rate-limited PIN: never bypass via local fallback.
-                    RejectInput(pinResp.Error);
-                    return;
-                }
-                else
-                {
-                    // Service offline fallback: read actual hash from disk (IPC config is redacted).
-                    AlarmConfig diskCfg = new AlarmStore().LoadConfig();
-                    valid = diskCfg != null && SecurityHelper.VerifyPin(entry, diskCfg.DismissPinHash, diskCfg.DismissPinSalt);
-                }
-
+                AlarmConfig diskCfg = new AlarmStore().LoadConfig();
+                bool valid = diskCfg != null && SecurityHelper.VerifyPin(entry, diskCfg.DismissPinHash, diskCfg.DismissPinSalt);
                 if (!valid)
                 {
                     RejectInput("Incorrect Dismiss PIN. Try again.");
@@ -660,7 +716,7 @@ namespace UltimateAlarm.UI
                 }
             }
 
-            IpcProtocol.SendRequest(new IpcRequest { Command = "DISMISS" }, 1500);
+            _allowClose = true;
             Close();
         }
 
@@ -1203,6 +1259,132 @@ namespace UltimateAlarm.UI
             ConfirmedByUser = TrustedClock.IsInternetSynced;
             DialogResult = DialogResult.OK;
             Close();
+        }
+    }
+
+    internal sealed class PinConfigDialog : DarkChromeForm
+    {
+        public string CurrentPin { get; private set; }
+        public string NewPin { get; private set; }
+        public bool ClearRequested { get; private set; }
+
+        private readonly bool _hasExisting;
+        private ModernTextBox _txtCurrent;
+        private ModernTextBox _txtNew;
+        private ModernTextBox _txtConfirm;
+        private Label _lblError;
+        private Icon _dlgIcon;
+
+        public PinConfigDialog(bool hasExistingPin)
+            : base(false, false, false, true)
+        {
+            _hasExisting = hasExistingPin;
+            Text = hasExistingPin ? "Change Dismiss PIN" : "Set Dismiss PIN";
+            Size = new Size(440, hasExistingPin ? 320 : 272);
+            StartPosition = FormStartPosition.CenterParent;
+
+            _dlgIcon = UiTheme.CreateAppIcon(false, 32);
+            Icon = _dlgIcon;
+            RefreshChromeIcon(_dlgIcon);
+
+            BuildLayout();
+        }
+
+        private void BuildLayout()
+        {
+            Panel content = new Panel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = UiTheme.BgCanvas,
+                Padding = new Padding(22, 12, 22, 12)
+            };
+
+            Label lblTitle = new Label
+            {
+                Text = _hasExisting ? "Update Dismiss PIN (PBKDF2-HMAC-SHA256)" : "Configure Dismiss PIN (PBKDF2-HMAC-SHA256)",
+                Font = UiTheme.FontSubTitle,
+                ForeColor = UiTheme.TextPrimary,
+                Location = new Point(22, 10),
+                AutoSize = true,
+                UseMnemonic = false
+            };
+            content.Controls.Add(lblTitle);
+
+            int y = 44;
+            if (_hasExisting)
+            {
+                Label lCur = new Label { Text = "Current PIN", Font = UiTheme.FontBodyBold, ForeColor = UiTheme.TextSecondary, Location = new Point(22, y + 6), AutoSize = true };
+                _txtCurrent = new ModernTextBox { Location = new Point(150, y), Size = new Size(254, 32), UseSystemPasswordChar = true };
+                content.Controls.AddRange(new Control[] { lCur, _txtCurrent });
+                y += 44;
+            }
+
+            Label lNew = new Label { Text = "New PIN (4-32)", Font = UiTheme.FontBodyBold, ForeColor = UiTheme.TextSecondary, Location = new Point(22, y + 6), AutoSize = true };
+            _txtNew = new ModernTextBox { Location = new Point(150, y), Size = new Size(254, 32), UseSystemPasswordChar = true };
+            content.Controls.AddRange(new Control[] { lNew, _txtNew });
+            y += 44;
+
+            Label lConf = new Label { Text = "Confirm PIN", Font = UiTheme.FontBodyBold, ForeColor = UiTheme.TextSecondary, Location = new Point(22, y + 6), AutoSize = true };
+            _txtConfirm = new ModernTextBox { Location = new Point(150, y), Size = new Size(254, 32), UseSystemPasswordChar = true };
+            content.Controls.AddRange(new Control[] { lConf, _txtConfirm });
+            y += 40;
+
+            _lblError = new Label { Text = "", Font = UiTheme.FontSmallBold, ForeColor = UiTheme.DangerRed, Location = new Point(22, y), Size = new Size(382, 20) };
+            content.Controls.Add(_lblError);
+            y += 28;
+
+            ModernButton btnSave = new ModernButton { Text = "Save PIN", Glyph = UiGlyph.Check, Tone = ButtonTone.Primary, Size = new Size(116, 34), Location = new Point(288, y) };
+            btnSave.Click += delegate { SaveClicked(); };
+            content.Controls.Add(btnSave);
+
+            if (_hasExisting)
+            {
+                ModernButton btnClear = new ModernButton { Text = "Clear PIN", Tone = ButtonTone.DangerGhost, Size = new Size(96, 34), Location = new Point(22, y) };
+                btnClear.Click += delegate
+                {
+                    CurrentPin = _txtCurrent != null ? (_txtCurrent.Text ?? "").Trim() : "";
+                    NewPin = "";
+                    ClearRequested = true;
+                    DialogResult = DialogResult.OK;
+                    Close();
+                };
+                content.Controls.Add(btnClear);
+            }
+
+            ModernButton btnCancel = new ModernButton { Text = "Cancel", Tone = ButtonTone.Secondary, Size = new Size(90, 34), Location = new Point(190, y) };
+            btnCancel.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
+            content.Controls.Add(btnCancel);
+
+            AcceptButton = btnSave;
+            CancelButton = btnCancel;
+            BodyHost.Controls.Add(content);
+        }
+
+        private void SaveClicked()
+        {
+            string p1 = (_txtNew.Text ?? "").Trim();
+            string p2 = (_txtConfirm.Text ?? "").Trim();
+            if (p1.Length < 4 || p1.Length > 32)
+            {
+                _lblError.Text = "PIN must be 4 to 32 characters.";
+                return;
+            }
+            if (!string.Equals(p1, p2, StringComparison.Ordinal))
+            {
+                _lblError.Text = "PIN confirmation does not match.";
+                return;
+            }
+            CurrentPin = _txtCurrent != null ? (_txtCurrent.Text ?? "").Trim() : "";
+            NewPin = p1;
+            ClearRequested = false;
+            DialogResult = DialogResult.OK;
+            Close();
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            if (_dlgIcon != null) { try { _dlgIcon.Dispose(); } catch { } _dlgIcon = null; }
+            base.OnFormClosed(e);
         }
     }
 }
